@@ -1,8 +1,4 @@
-use crate::{
-    ingest::canonical,
-    store::{Kind, Store},
-    unix_now,
-};
+use crate::{ingest::canonical, store::Store, unix_now};
 use axum::{
     extract::{ConnectInfo, ContentLengthLimit, Extension},
     http::{header, Request, StatusCode},
@@ -39,7 +35,7 @@ impl View {
         Router::new()
             .route("/", get(page))
             .route("/api/devices", get(devices))
-            .route("/api/devices/kind", post(set_kind))
+            .route("/api/vehicles", post(add_vehicle).delete(remove_vehicle))
             .layer(middleware::from_fn(guard))
             .layer(Extension(self.clone()))
     }
@@ -82,26 +78,45 @@ async fn page() -> Response {
 }
 
 #[derive(Deserialize)]
-struct KindUpdate {
+struct VehicleId {
     id: String,
-    kind: Option<Kind>,
+}
+
+impl VehicleId {
+    // The RustDesk client shows numeric IDs in groups ("123 456 789").
+    fn typed(&self) -> String {
+        self.id.split_whitespace().collect()
+    }
+}
+
+type VehicleBody = ContentLengthLimit<Json<VehicleId>, 1024>;
+
+fn changed(what: &str, result: Result<bool, sqlx::Error>) -> StatusCode {
+    match result {
+        Ok(true) => StatusCode::NO_CONTENT,
+        Ok(false) => StatusCode::NOT_FOUND,
+        Err(err) => {
+            log::error!("{what} failed: {err}");
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    }
 }
 
 // `Json` refuses any content type but application/json. A page on another
 // site cannot send that here without a CORS preflight, which is never
-// answered, so a form or script elsewhere cannot change marks.
-async fn set_kind(
+// answered, so a form or script elsewhere cannot change the vehicles.
+async fn add_vehicle(
     Extension(state): Extension<Arc<View>>,
-    ContentLengthLimit(Json(update)): ContentLengthLimit<Json<KindUpdate>, 1024>,
+    ContentLengthLimit(Json(body)): VehicleBody,
 ) -> StatusCode {
-    match state.store.set_kind(&update.id, update.kind).await {
-        Ok(true) => StatusCode::NO_CONTENT,
-        Ok(false) => StatusCode::NOT_FOUND,
-        Err(err) => {
-            log::error!("device mark failed: {err}");
-            StatusCode::SERVICE_UNAVAILABLE
-        }
-    }
+    changed("vehicle add", state.store.add_vehicle(&body.typed()).await)
+}
+
+async fn remove_vehicle(
+    Extension(state): Extension<Arc<View>>,
+    ContentLengthLimit(Json(body)): VehicleBody,
+) -> StatusCode {
+    changed("vehicle remove", state.store.remove_vehicle(&body.typed()).await)
 }
 
 async fn devices(Extension(state): Extension<Arc<View>>) -> Response {

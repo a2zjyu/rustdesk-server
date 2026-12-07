@@ -1,9 +1,13 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous},
     ConnectOptions, Row, SqlitePool,
 };
-use std::{collections::HashMap, path::Path, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    time::Duration,
+};
 
 const MAX_FIELD_CHARS: usize = 200;
 
@@ -22,27 +26,9 @@ pub struct SysInfo {
     pub memory: String,
 }
 
-/// What an operator marked a device as on the list page.
-#[derive(Deserialize, Clone, Copy)]
-#[serde(rename_all = "lowercase")]
-pub enum Kind {
-    Vehicle,
-    Pc,
-}
-
-impl Kind {
-    fn as_str(self) -> &'static str {
-        match self {
-            Kind::Vehicle => "vehicle",
-            Kind::Pc => "pc",
-        }
-    }
-}
-
 #[derive(Serialize, Debug)]
 pub struct Device {
     pub id: String,
-    pub kind: Option<String>,
     pub created_at: String,
     pub ip: String,
     pub hostname: Option<String>,
@@ -91,15 +77,26 @@ impl Store {
         )
         .execute(&own)
         .await?;
-        // Keyed by the hbbs peer guid, which stays the same when a device changes its ID.
-        sqlx::query(
-            "create table if not exists device_kind (
-                guid blob primary key not null,
-                kind text not null
-            ) without rowid",
-        )
-        .execute(&own)
-        .await?;
+        // The devices an operator registered as vehicles. Keyed by the hbbs peer
+        // guid, which stays the same when a device changes its ID.
+        sqlx::query("create table if not exists vehicle (guid blob primary key not null) without rowid")
+            .execute(&own)
+            .await?;
+        // An earlier version kept every device's reports and a vehicle/PC mark.
+        // Keep the vehicles, and drop the reports because they include PCs;
+        // vehicles send theirs again within minutes.
+        let marks = sqlx::query("select 1 from sqlite_master where type = 'table' and name = 'device_kind'")
+            .fetch_optional(&own)
+            .await?;
+        if marks.is_some() {
+            let mut tx = own.begin().await?;
+            sqlx::query("insert or ignore into vehicle (guid) select guid from device_kind where kind = 'vehicle'")
+                .execute(&mut tx)
+                .await?;
+            sqlx::query("delete from device").execute(&mut tx).await?;
+            sqlx::query("drop table device_kind").execute(&mut tx).await?;
+            tx.commit().await?;
+        }
         // hbbs may not have created its database yet, so connect on first use.
         let hbbs = SqlitePoolOptions::new()
             .max_connections(2)
@@ -108,18 +105,74 @@ impl Store {
         Ok(Self { own, hbbs })
     }
 
-    pub async fn is_registered(&self, id: &str, uuid: &[u8]) -> Result<bool, sqlx::Error> {
+    /// Whether hbbs has this ID with the same UUID and it is a registered
+    /// vehicle. A device that `declared` itself a vehicle is registered first.
+    pub async fn is_vehicle(&self, id: &str, uuid: &[u8], declared: bool) -> Result<bool, sqlx::Error> {
         if uuid.is_empty() {
             return Ok(false);
         }
-        let row = sqlx::query("select uuid from peer where id = ?")
+        let row = sqlx::query("select guid, uuid from peer where id = ?")
             .bind(id)
             .fetch_optional(&self.hbbs)
             .await?;
-        Ok(match row {
-            Some(row) => row.try_get::<Vec<u8>, _>(0)? == uuid,
-            None => false,
-        })
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        if row.try_get::<Vec<u8>, _>("uuid")? != uuid {
+            return Ok(false);
+        }
+        let guid: Vec<u8> = row.try_get("guid")?;
+        if declared {
+            sqlx::query("insert or ignore into vehicle (guid) values (?)")
+                .bind(guid)
+                .execute(&self.own)
+                .await?;
+            return Ok(true);
+        }
+        let vehicle = sqlx::query("select 1 from vehicle where guid = ?")
+            .bind(guid)
+            .fetch_optional(&self.own)
+            .await?;
+        Ok(vehicle.is_some())
+    }
+
+    async fn peer_guid(&self, id: &str) -> Result<Option<Vec<u8>>, sqlx::Error> {
+        let row = sqlx::query("select guid from peer where id = ?")
+            .bind(id)
+            .fetch_optional(&self.hbbs)
+            .await?;
+        row.map(|row| row.try_get(0)).transpose()
+    }
+
+    /// Registers a device as a vehicle. Returns false if hbbs has no such ID.
+    pub async fn add_vehicle(&self, id: &str) -> Result<bool, sqlx::Error> {
+        let Some(guid) = self.peer_guid(id).await? else {
+            return Ok(false);
+        };
+        sqlx::query("insert or ignore into vehicle (guid) values (?)")
+            .bind(guid)
+            .execute(&self.own)
+            .await?;
+        Ok(true)
+    }
+
+    /// Takes a device off the vehicles, along with what it reported. Returns
+    /// false if hbbs has no such ID.
+    pub async fn remove_vehicle(&self, id: &str) -> Result<bool, sqlx::Error> {
+        let Some(guid) = self.peer_guid(id).await? else {
+            return Ok(false);
+        };
+        let mut tx = self.own.begin().await?;
+        sqlx::query("delete from vehicle where guid = ?")
+            .bind(guid)
+            .execute(&mut tx)
+            .await?;
+        sqlx::query("delete from device where id = ?")
+            .bind(id)
+            .execute(&mut tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn record_heartbeat(
@@ -197,40 +250,8 @@ impl Store {
         tx.commit().await
     }
 
-    /// Marks a registered device, or clears the mark with `None`. Returns
-    /// false if hbbs has no such ID.
-    pub async fn set_kind(&self, id: &str, kind: Option<Kind>) -> Result<bool, sqlx::Error> {
-        let row = sqlx::query("select guid from peer where id = ?")
-            .bind(id)
-            .fetch_optional(&self.hbbs)
-            .await?;
-        let Some(row) = row else {
-            return Ok(false);
-        };
-        let guid: Vec<u8> = row.try_get(0)?;
-        match kind {
-            Some(kind) => {
-                sqlx::query(
-                    "insert into device_kind (guid, kind) values (?, ?)
-                     on conflict(guid) do update set kind = excluded.kind",
-                )
-                .bind(guid)
-                .bind(kind.as_str())
-                .execute(&self.own)
-                .await?
-            }
-            None => {
-                sqlx::query("delete from device_kind where guid = ?")
-                    .bind(guid)
-                    .execute(&self.own)
-                    .await?
-            }
-        };
-        Ok(true)
-    }
-
-    /// Every peer hbbs knows, with what that same machine (ID and UUID both
-    /// matching) reported here.
+    /// The hbbs peers registered as vehicles, with what that same machine (ID
+    /// and UUID both matching) reported here. Other peers are left out entirely.
     pub async fn list(&self, now: i64, online_secs: i64) -> Result<Vec<Device>, sqlx::Error> {
         let mut reported = HashMap::new();
         let rows = sqlx::query(
@@ -243,12 +264,9 @@ impl Store {
         for row in rows {
             reported.insert(row.try_get::<String, _>("id")?, row);
         }
-        let mut kinds: HashMap<Vec<u8>, String> = HashMap::new();
-        let rows = sqlx::query("select guid, kind from device_kind")
-            .fetch_all(&self.own)
-            .await?;
-        for row in rows {
-            kinds.insert(row.try_get("guid")?, row.try_get("kind")?);
+        let mut vehicles: HashSet<Vec<u8>> = HashSet::new();
+        for row in sqlx::query("select guid from vehicle").fetch_all(&self.own).await? {
+            vehicles.insert(row.try_get("guid")?);
         }
         let peers = sqlx::query(
             "select guid, id, uuid, cast(created_at as text) as created_at, info
@@ -256,9 +274,11 @@ impl Store {
         )
         .fetch_all(&self.hbbs)
         .await?;
-        let mut devices = Vec::with_capacity(peers.len());
+        let mut devices = Vec::with_capacity(vehicles.len());
         for peer in peers {
-            let guid: Vec<u8> = peer.try_get("guid")?;
+            if !vehicles.contains(&peer.try_get::<Vec<u8>, _>("guid")?) {
+                continue;
+            }
             let id: String = peer.try_get("id")?;
             let uuid: Vec<u8> = peer.try_get("uuid")?;
             let created_at: Option<String> = peer.try_get("created_at")?;
@@ -268,7 +288,6 @@ impl Store {
                     .map(|t| format!("{}Z", t.replacen(' ', "T", 1)))
                     .unwrap_or_default(),
                 ip: registered_ip(&info),
-                kind: kinds.remove(&guid),
                 id,
                 hostname: None,
                 os: None,

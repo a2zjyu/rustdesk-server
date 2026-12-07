@@ -33,7 +33,7 @@ async fn main() {
 async fn run() -> Result<(), Box<dyn Error>> {
     let args = App::new("hbbs-devices")
         .version(env!("CARGO_PKG_VERSION"))
-        .about("Collects the heartbeat/sysinfo that RustDesk clients post to port 21114 and lists the devices registered in hbbs")
+        .about("Collects the heartbeat/sysinfo that RustDesk clients post to port 21114 and lists the hbbs devices registered as vehicles")
         .arg(Arg::with_name("ingest").long("ingest").takes_value(true).default_value("0.0.0.0:21114")
             .help("Address clients post heartbeat/sysinfo to (must be reachable by the devices)"))
         .arg(Arg::with_name("view").long("view").takes_value(true).default_value("127.0.0.1:21120")

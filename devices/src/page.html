@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>RustDesk 등록 장치</title>
+<title>RustDesk 차량</title>
 <style>
 :root {
   color-scheme: light dark;
@@ -36,17 +36,19 @@ h1 { font-size: 20px; margin: 0; }
 }
 .filters button b { font-variant-numeric: tabular-nums; margin-left: 4px; }
 .filters button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
-.filters .sep { width: 1px; align-self: stretch; background: var(--line); margin: 0 4px; }
-select.kind {
-  font: inherit; font-size: 13px; color: var(--text); background: var(--panel);
-  border: 1px solid var(--line); border-radius: 6px; padding: 2px 4px; cursor: pointer;
-}
-select.kind.unset { color: var(--muted); }
-#q {
+#q, #add-id {
   font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line);
-  border-radius: 8px; padding: 6px 10px; flex: 1 1 220px; max-width: 360px; margin-left: auto;
+  border-radius: 8px; padding: 6px 10px;
 }
-button:focus-visible, #q:focus-visible, th:focus-visible, tr:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#q { flex: 1 1 220px; max-width: 360px; margin-left: auto; }
+#add-id { width: 200px; }
+#add button, tr.detail button, .pager button {
+  font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line);
+  border-radius: 8px; padding: 6px 12px; cursor: pointer;
+}
+tr.detail button { margin-top: 10px; font-size: 13px; padding: 4px 10px; }
+#add-msg { color: var(--muted); font-size: 13px; }
+button:focus-visible, input:focus-visible, th:focus-visible, tr:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 #error { display: none; background: var(--err-bg); color: var(--err); border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; }
 .wrap { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; white-space: nowrap; }
@@ -70,6 +72,10 @@ tr.detail dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 1
 tr.detail dt { font-weight: 600; }
 tr.detail dd { margin: 0; color: var(--text); overflow-wrap: anywhere; }
 .empty { padding: 32px 12px; text-align: center; color: var(--muted); }
+.pager { display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 12px; color: var(--muted); font-size: 13px; }
+.pager[hidden] { display: none; }
+.pager button { padding: 4px 12px; font-size: 13px; }
+.pager button:disabled { opacity: .45; cursor: default; }
 .muted { color: var(--muted); }
 footer { margin-top: 12px; color: var(--muted); font-size: 12px; }
 </style>
@@ -77,13 +83,18 @@ footer { margin-top: 12px; color: var(--muted); font-size: 12px; }
 <body>
 <main>
   <header>
-    <h1>RustDesk 등록 장치</h1>
+    <h1>RustDesk 차량</h1>
     <span id="updated" aria-live="polite">불러오는 중…</span>
   </header>
   <div id="error" role="alert"></div>
+  <form class="bar" id="add">
+    <input id="add-id" placeholder="차량의 RustDesk ID" aria-label="등록할 차량의 RustDesk ID" autocomplete="off" required>
+    <button type="submit">차량 등록</button>
+    <span id="add-msg" aria-live="polite"></span>
+  </form>
   <div class="bar">
     <div class="filters" id="filters"></div>
-    <input id="q" type="search" placeholder="ID, 구분, 호스트명, OS, IP 검색" aria-label="장치 검색" autocomplete="off">
+    <input id="q" type="search" placeholder="ID, 호스트명, OS, IP 검색" aria-label="차량 검색" autocomplete="off">
   </div>
   <div class="wrap">
     <table>
@@ -91,15 +102,16 @@ footer { margin-top: 12px; color: var(--muted); font-size: 12px; }
       <tbody id="rows"></tbody>
     </table>
   </div>
+  <nav class="pager" id="pager" aria-label="페이지" hidden></nav>
   <footer id="note"></footer>
 </main>
 <script>
 "use strict";
 const REFRESH_MS = 15000;
+const PAGE_SIZE = 20;
 const COLUMNS = [
   { key: "state", label: "상태" },
   { key: "id", label: "ID" },
-  { key: "kind", label: "구분" },
   { key: "hostname", label: "호스트명" },
   { key: "os", label: "OS" },
   { key: "version", label: "버전" },
@@ -113,14 +125,11 @@ const STATES = {
   none: { label: "보고 없음", rank: 2 },
 };
 const FILTERS = [["all", "전체"], ["online", "온라인"], ["offline", "오프라인"], ["none", "보고 없음"]];
-const KINDS = { vehicle: { label: "차량", rank: 0 }, pc: { label: "사용자 PC", rank: 1 } };
-const KIND_FILTERS = [["vehicle", "차량"], ["pc", "사용자 PC"], ["unset", "미지정"]];
 
 let data = { now: 0, online_secs: 60, devices: [] };
 let filter = "all";
-let kindFilter = null;
+let page = 0;
 let fetchedAt = "";
-let deferred = 0;
 let sort = { key: "state", dir: 1 };
 const open = new Set();
 const $ = (id) => document.getElementById(id);
@@ -135,10 +144,6 @@ function el(tag, props, ...children) {
 function stateOf(d) {
   if (d.online) return "online";
   return d.heartbeat_at ? "offline" : "none";
-}
-
-function kindOf(d) {
-  return KINDS[d.kind] ? d.kind : "unset";
 }
 
 function ago(at) {
@@ -163,7 +168,6 @@ function localTime(ms) {
 function sortValue(d, key) {
   if (key === "state") return STATES[stateOf(d)].rank;
   if (key === "heartbeat_at") return d.heartbeat_at || 0;
-  if (key === "kind") return KINDS[d.kind] ? KINDS[d.kind].rank : 2;
   return (d[key] || "").toString().toLowerCase();
 }
 
@@ -171,10 +175,8 @@ function visible() {
   const q = $("q").value.trim().toLowerCase();
   const list = data.devices.filter((d) => {
     if (filter !== "all" && stateOf(d) !== filter) return false;
-    if (kindFilter && kindOf(d) !== kindFilter) return false;
     if (!q) return true;
-    const kind = KINDS[d.kind] ? KINDS[d.kind].label : "미지정";
-    return [d.id, kind, d.hostname, d.os, d.version, d.ip, d.heartbeat_ip, d.username]
+    return [d.id, d.hostname, d.os, d.version, d.ip, d.heartbeat_ip, d.username]
       .some((v) => v && v.toLowerCase().includes(q));
   });
   list.sort((a, b) => {
@@ -194,6 +196,7 @@ function renderHead() {
     if (sort.key === col.key) th.setAttribute("aria-sort", sort.dir > 0 ? "ascending" : "descending");
     const pick = () => {
       sort = { key: col.key, dir: sort.key === col.key ? -sort.dir : 1 };
+      page = 0;
       render();
     };
     th.addEventListener("click", pick);
@@ -203,8 +206,8 @@ function renderHead() {
 }
 
 function renderFilters() {
-  const counts = { all: data.devices.length, online: 0, offline: 0, none: 0, vehicle: 0, pc: 0, unset: 0 };
-  for (const d of data.devices) { counts[stateOf(d)]++; counts[kindOf(d)]++; }
+  const counts = { all: data.devices.length, online: 0, offline: 0, none: 0 };
+  for (const d of data.devices) counts[stateOf(d)]++;
   const box = $("filters");
   box.replaceChildren();
   const chip = (key, label, pressed, pick) => {
@@ -213,45 +216,50 @@ function renderFilters() {
     button.addEventListener("click", () => { pick(); render(); });
     box.append(button);
   };
-  for (const [key, label] of FILTERS) chip(key, label, filter === key, () => { filter = key; });
-  box.append(el("span", { className: "sep" }));
-  // A second press on the same kind clears it.
-  for (const [key, label] of KIND_FILTERS) {
-    chip(key, label, kindFilter === key, () => { kindFilter = kindFilter === key ? null : key; });
+  for (const [key, label] of FILTERS) chip(key, label, filter === key, () => { filter = key; page = 0; });
+}
+
+function showError(text) {
+  $("error").textContent = text;
+  $("error").style.display = "block";
+}
+
+async function changeVehicle(method, id) {
+  const res = await fetch("api/vehicles", {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id }),
+  });
+  if (!res.ok && res.status !== 404) throw new Error("HTTP " + res.status);
+  return res.ok;
+}
+
+async function addVehicle(e) {
+  e.preventDefault();
+  const id = $("add-id").value.replace(/\s+/g, "");
+  if (!id) return;
+  try {
+    if (await changeVehicle("POST", id)) {
+      $("add-id").value = "";
+      $("add-msg").textContent = id + " 등록됨. 켜져 있으면 1분 안에 상태가, 2분 안에 장치 정보가 들어옵니다.";
+      await load();
+    } else {
+      $("add-msg").textContent = "RustDesk 서버에 없는 ID입니다: " + id;
+    }
+  } catch (err) {
+    $("add-msg").textContent = "";
+    showError(id + "을(를) 등록하지 못했습니다 (" + err.message + ").");
   }
 }
 
-function kindSelect(d) {
-  const select = el("select", { className: "kind" + (KINDS[d.kind] ? "" : " unset") });
-  select.setAttribute("aria-label", d.id + " 구분");
-  select.append(el("option", { value: "", textContent: "미지정" }));
-  for (const [key, kind] of Object.entries(KINDS)) select.append(el("option", { value: key, textContent: kind.label }));
-  select.value = KINDS[d.kind] ? d.kind : "";
-  // Keep clicks and keys on the select from opening the row's detail.
-  for (const type of ["click", "keydown"]) select.addEventListener(type, (e) => e.stopPropagation());
-  select.addEventListener("change", () => saveKind(d, select.value || null));
-  select.addEventListener("blur", () => setTimeout(() => { if (deferred) { deferred = 0; render(); } }, 0));
-  return select;
-}
-
-async function saveKind(d, kind) {
+async function removeVehicle(d) {
   try {
-    const res = await fetch("api/devices/kind", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id: d.id, kind }),
-    });
-    if (!res.ok) throw new Error("HTTP " + res.status);
-    // The list may have been refreshed while the select was open.
-    const current = data.devices.find((x) => x.id === d.id);
-    if (current) current.kind = kind;
-    $("error").style.display = "none";
-    deferred = 0;
-    render();
+    await changeVehicle("DELETE", d.id);
+    open.delete(d.id);
+    $("add-msg").textContent = d.id + " 등록 해제됨. 차량 표시가 있는 장치는 다음 보고 때 다시 등록됩니다.";
+    await load();
   } catch (err) {
-    $("error").textContent = d.id + "의 구분을 저장하지 못했습니다 (" + err.message + ").";
-    $("error").style.display = "block";
-    renderRows();
+    showError(d.id + "의 등록을 해제하지 못했습니다 (" + err.message + ").");
   }
 }
 
@@ -263,10 +271,32 @@ function detailRow(d) {
     ["마지막 신호", d.heartbeat_at ? localTime(d.heartbeat_at * 1000) : null],
   ].filter(([, v]) => v);
   const dl = el("dl");
-  if (!items.length) dl.append(el("dd", { textContent: "이 장치는 21114 포트로 보고한 적이 없습니다." }));
+  if (!items.length) dl.append(el("dd", { textContent: "이 장치는 차량으로 등록된 뒤 21114 포트로 보고한 적이 없습니다." }));
   for (const [k, v] of items) dl.append(el("dt", { textContent: k }), el("dd", { textContent: v }));
-  const td = el("td", { colSpan: COLUMNS.length }, dl);
+  const remove = el("button", { type: "button", textContent: "차량 등록 해제" });
+  remove.addEventListener("click", () => removeVehicle(d));
+  const td = el("td", { colSpan: COLUMNS.length }, dl, remove);
   return el("tr", { className: "detail" }, td);
+}
+
+function renderPager(total) {
+  const pager = $("pager");
+  pager.replaceChildren();
+  pager.hidden = total <= PAGE_SIZE;
+  if (pager.hidden) return;
+  const pages = Math.ceil(total / PAGE_SIZE);
+  const go = (label, to) => {
+    const button = el("button", { type: "button", textContent: label, disabled: to < 0 || to >= pages });
+    button.addEventListener("click", () => { page = to; renderRows(); });
+    return button;
+  };
+  const from = page * PAGE_SIZE + 1, to = Math.min(total, (page + 1) * PAGE_SIZE);
+  pager.append(
+    el("span", { textContent: total + "대 중 " + from + "–" + to }),
+    go("이전", page - 1),
+    el("span", { textContent: (page + 1) + " / " + pages }),
+    go("다음", page + 1),
+  );
 }
 
 function renderRows() {
@@ -274,11 +304,18 @@ function renderRows() {
   body.replaceChildren();
   const list = visible();
   if (!list.length) {
-    const text = data.devices.length ? "조건에 맞는 장치가 없습니다." : "등록된 장치가 없습니다.";
+    const text = data.devices.length
+      ? "조건에 맞는 차량이 없습니다."
+      : "등록된 차량이 없습니다. 설치 스크립트가 차량 표시를 넣은 차량은 자동으로 나타납니다. "
+        + "그 전에 설치한 차량은 위에서 RustDesk ID를 입력해 등록하세요.";
     body.append(el("tr", null, el("td", { colSpan: COLUMNS.length, className: "empty", textContent: text })));
+    renderPager(0);
     return;
   }
-  for (const d of list) {
+  // A refresh or a removal can leave fewer pages than before.
+  page = Math.min(page, Math.ceil(list.length / PAGE_SIZE) - 1);
+  renderPager(list.length);
+  for (const d of list.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE)) {
     const state = stateOf(d);
     const stateCell = el("td", null, el("span", { className: "badge " + state, textContent: STATES[state].label }));
     if (d.conns > 0) stateCell.append(el("span", { className: "conns", textContent: "접속 중 " + d.conns }));
@@ -286,7 +323,6 @@ function renderRows() {
     const tr = el("tr", { className: "device", tabIndex: 0 },
       stateCell,
       el("td", { className: "id", textContent: d.id }),
-      el("td", null, kindSelect(d)),
       el("td", { textContent: d.hostname || "—" }),
       el("td", { className: "os", textContent: d.os || "—", title: d.os || "" }),
       el("td", { className: "num", textContent: d.version || "—" }),
@@ -308,8 +344,9 @@ function render() {
   renderFilters();
   renderRows();
   if (fetchedAt) $("updated").textContent = "갱신 " + fetchedAt;
-  $("note").textContent = "온라인: 마지막 신호가 " + data.online_secs + "초 이내인 장치. "
-    + "보고 없음: hbbs에는 등록됐지만 21114 포트로 신호를 보낸 적이 없는 장치.";
+  $("note").textContent = "차량으로 등록한 장치만 표시하며, 그 외 장치가 보낸 정보는 저장하지 않습니다. "
+    + "온라인: 마지막 신호가 " + data.online_secs + "초 이내. "
+    + "보고 없음: 등록된 뒤 21114 포트로 신호를 보낸 적이 없음.";
 }
 
 async function load() {
@@ -319,22 +356,14 @@ async function load() {
     data = await res.json();
     fetchedAt = clock(new Date());
     $("error").style.display = "none";
-    // Rebuilding the rows would close a select the user has open, so wait
-    // until it loses focus, but for two refreshes at most.
-    const active = document.activeElement;
-    if (active && active.classList.contains("kind") && deferred < 2) {
-      deferred++;
-      return;
-    }
-    deferred = 0;
     render();
   } catch (err) {
-    $("error").textContent = "장치 목록을 불러오지 못했습니다 (" + err.message + "). 마지막으로 받은 내용을 보여 줍니다.";
-    $("error").style.display = "block";
+    showError("차량 목록을 불러오지 못했습니다 (" + err.message + "). 마지막으로 받은 내용을 보여 줍니다.");
   }
 }
 
-$("q").addEventListener("input", renderRows);
+$("q").addEventListener("input", () => { page = 0; renderRows(); });
+$("add").addEventListener("submit", addVehicle);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
 setInterval(() => { if (!document.hidden) load(); }, REFRESH_MS);
 render();

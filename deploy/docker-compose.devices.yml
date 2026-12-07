@@ -1,4 +1,4 @@
-# 장치 목록 서비스(hbbs-devices)와 그 앞에 두는 nginx.
+# 차량 목록 서비스(hbbs-devices)와 그 앞에 두는 nginx.
 # 서버의 기존 compose(hbbs, hbbr)에 덧붙여 띄운다. 자세한 내용은 deploy/README.md.
 #
 #   DEVICES_IMAGE=a2z/rustdesk-server:<커밋12자리> \
@@ -63,7 +63,7 @@ configs:
           location = /api/devices {
               proxy_pass $$devices;
           }
-          location = /api/devices/kind {
+          location = /api/vehicles {
               proxy_pass $$devices;
           }
           location / {
