@@ -36,7 +36,7 @@ deploy/build.sh        # → a2z/rustdesk-server:<커밋12자리>
 | 리스너 | 기본 주소 | 하는 일 | 열어 줄 범위 |
 |---|---|---|---|
 | 수집 `--ingest` | `0.0.0.0:21114` | 클라이언트가 보내는 `POST /api/heartbeat`, `POST /api/sysinfo`만 받는다 | 차량이 LTE로 들어오므로 외부 |
-| 조회 `--view` | `127.0.0.1:21120` | 장치 목록 페이지(`/`)와 `GET /api/devices` | 사내망만 |
+| 조회 `--view` | `127.0.0.1:21120` | 장치 목록 페이지(`/`)와 `GET /api/devices` | 사내망만 (nginx를 거침) |
 
 - 클라이언트는 API 서버 설정이 비어 있으면 `http://<ID 서버>:21114`로 15초마다 heartbeat를 보낸다. 클라이언트 설정은 바꾸지 않는다.
 - 목록은 hbbs의 `peer` 테이블(`db_v2.sqlite3`, 읽기 전용으로 엶)이 기준이다. ID와 UUID가 `peer`와 모두 같은 장치가 보낸 것만 저장하므로, 등록되지 않은 ID로 보낸 요청은 목록에 나타나지 않는다.
@@ -45,29 +45,25 @@ deploy/build.sh        # → a2z/rustdesk-server:<커밋12자리>
 
 ### compose
 
-`hbbs` 서비스와 같은 설정(비root 1001, 읽기 전용, `./data:/root`)에 아래만 다르게 한다. 두 DB 파일은 작업 폴더(`/root`)에서 찾으므로 경로 옵션은 필요 없다.
+`deploy/docker-compose.devices.yml`에 `hbbs-devices`와 그 앞에 두는 nginx(`devices-nginx`)가 들어 있다. 서버의 기존 compose 폴더에서 기존 파일에 덧붙여 띄운다.
 
-```yaml
-  hbbs-devices:
-    container_name: hbbs-devices
-    image: a2z/rustdesk-server:<커밋12자리>
-    command: hbbs-devices --view 0.0.0.0:21120
-    ports:
-      - 21114:21114
-      - <서버의 사내 IP>:21120:21120
-    volumes:
-      - ./data:/root
-    restart: unless-stopped
+```bash
+DEVICES_IMAGE=a2z/rustdesk-server:<커밋12자리> \
+DEVICES_PAGE_ADDR=<서버의 사내 IP>:80 \
+docker compose -f docker-compose.yml -f <레포>/deploy/docker-compose.devices.yml up -d
 ```
 
-- `./data`는 읽기 전용으로 마운트하지 않는다. `db_devices.sqlite3`를 여기에 쓰고, WAL 모드인 hbbs DB를 읽을 때도 `-shm` 파일에 접근해야 한다.
-- 공유기·방화벽에서는 TCP 21114만 서버로 넘기고 21120은 넘기지 않는다.
-- 조회 쪽은 접속한 주소가 `--view-allow`(기본값: 루프백과 사설 대역) 안에 있을 때만 응답하고, 나머지는 403이다. `X-Forwarded-For` 같은 헤더는 보지 않는다.
-- 수집 쪽은 주소 하나(IPv6는 /64)당 10초에 300건(`--rate`)까지 받고, 본문은 8KB까지 받는다.
+- 두 값은 compose 폴더의 `.env`에 적어 두어도 된다. `DEVICES_PAGE_ADDR`를 주지 않으면 `127.0.0.1:8080`에만 열려 서버 자신만 볼 수 있다.
+- 조회 페이지는 nginx를 거쳐서만 들어온다. `hbbs-devices`의 21120은 호스트에 게시하지 않고, nginx가 compose 네트워크 안에서 `/`와 `/api/devices`만 넘긴다.
+- 사내망 제한은 nginx의 `allow`/`deny`가 맡는다(기본값: 루프백과 사설 대역, 나머지는 403). 사내 대역이 정해져 있으면 파일에서 그 대역만 남긴다. nginx 뒤에서는 `hbbs-devices`가 보는 접속 주소가 nginx 컨테이너라서 `--view-allow`는 걸러 주지 못한다.
+- 수집(21114)은 nginx를 거치지 않고 `hbbs-devices`가 직접 받는다. 주소 하나(IPv6는 /64)당 10초에 300건(`--rate`), 본문 8KB까지다.
+- `hbbs-devices`는 `hbbs`와 같은 설정(비root 1001, 읽기 전용, `./data:/root`)으로 뜬다. `./data`는 읽기 전용으로 마운트하지 않는다. `db_devices.sqlite3`를 여기에 쓰고, WAL 모드인 hbbs DB를 읽을 때도 `-shm` 파일에 접근해야 한다.
+- 공유기·방화벽에서는 TCP 21114만 서버로 넘기고, nginx 포트는 넘기지 않는다.
+- nginx 설정을 compose 파일 안에 적었으므로 Docker Compose 2.23.1 이상이 필요하다.
 
 ### 배포 후 확인
 
-- 사내 PC에서 `http://<서버의 사내 IP>:21120/`이 열리고, 외부(LTE 테더링 등)에서는 21120에 닿지 않는지 확인한다.
+- 사내 PC에서 `http://<서버의 사내 IP>/`가 열리고, 외부(LTE 테더링 등)에서는 닿지 않는지 확인한다.
 - 차량을 켜고 1분 안에 "온라인"이 되는지, 끄고 1분 뒤 "오프라인"이 되는지 확인한다(`--online-secs`, 기본 60초).
-- 행을 눌러 "신호를 보낸 IP"가 장치의 실제 주소인지 확인한다. 모든 장치가 Docker 게이트웨이 주소(`172.x.0.1`) 하나로 보이면 컨테이너가 접속 주소를 못 받는 것이다. 이때는 주소별 요청 제한과 `--view-allow`가 제 역할을 못 하므로 `network_mode: host`로 바꾸고 `--view <서버의 사내 IP>:21120`으로 띄운다.
+- 행을 눌러 "신호를 보낸 IP"가 장치의 실제 주소인지 확인한다. 모든 장치가 Docker 게이트웨이 주소(`172.x.0.1`) 하나로 보이면 컨테이너가 접속 주소를 못 받는 것이다. 이때는 주소별 요청 제한과 nginx의 `allow`/`deny`가 제 역할을 못 하므로 두 서비스를 `network_mode: host`로 바꾼다.
 - 켜져 있는데도 "보고 없음"으로 남는 장치는 그 장치에서 21114로 나가는 길이 막혔는지 본다.
