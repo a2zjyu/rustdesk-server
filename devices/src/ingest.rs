@@ -107,10 +107,9 @@ impl Ingest {
         *n <= self.max_per_window
     }
 
-    /// The UUID bytes if hbbs has this ID with the same UUID and it is a
-    /// registered vehicle, or `declared` itself one just now. Reports from any
-    /// other device are not kept.
-    async fn vehicle_uuid(&self, id: &str, uuid: &str, declared: bool) -> Option<Vec<u8>> {
+    /// The guid of the hbbs peer that sent a report: the ID must be registered
+    /// in hbbs with the same UUID.
+    async fn reporter(&self, id: &str, uuid: &str) -> Option<Vec<u8>> {
         if id.is_empty() || id.len() > MAX_ID_BYTES {
             return None;
         }
@@ -118,9 +117,8 @@ impl Ingest {
         if uuid.len() > MAX_UUID_BYTES {
             return None;
         }
-        match self.store.is_vehicle(id, &uuid, declared).await {
-            Ok(true) => Some(uuid),
-            Ok(false) => None,
+        match self.store.reporter(id, &uuid).await {
+            Ok(guid) => guid,
             Err(err) => {
                 self.warn("peer lookup", &err);
                 None
@@ -187,12 +185,13 @@ async fn heartbeat(
     let Ok(report) = serde_json::from_slice::<Heartbeat>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if let Some(uuid) = state.vehicle_uuid(&report.id, &report.uuid, false).await {
+    if let Some(guid) = state.reporter(&report.id, &report.uuid).await {
         let ip = canonical(addr.ip()).to_string();
         let conns = report.conns.len() as i64;
+        // Kept only if the device is a registered vehicle.
         if let Err(err) = state
             .store
-            .record_heartbeat(&report.id, &uuid, &ip, report.ver, conns, unix_now())
+            .record_heartbeat(&guid, &ip, report.ver, conns, unix_now())
             .await
         {
             state.warn("heartbeat write", &err);
@@ -211,8 +210,12 @@ async fn sysinfo(
     let Ok(report) = serde_json::from_slice::<SysInfoReport>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let declared = report.note.trim() == VEHICLE_NOTE;
-    if let Some(uuid) = state.vehicle_uuid(&report.id, &report.uuid, declared).await {
+    if let Some(guid) = state.reporter(&report.id, &report.uuid).await {
+        if report.note.trim() == VEHICLE_NOTE {
+            if let Err(err) = state.store.register(&guid).await {
+                state.warn("vehicle registration", &err);
+            }
+        }
         let info = SysInfo {
             hostname: report.hostname,
             os: report.os,
@@ -221,11 +224,8 @@ async fn sysinfo(
             cpu: report.cpu,
             memory: report.memory,
         };
-        if let Err(err) = state
-            .store
-            .record_sysinfo(&report.id, &uuid, &info, unix_now())
-            .await
-        {
+        // Kept only if the device is a registered vehicle.
+        if let Err(err) = state.store.record_sysinfo(&guid, &info, unix_now()).await {
             state.warn("sysinfo write", &err);
         }
     }

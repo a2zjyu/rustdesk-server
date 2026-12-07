@@ -17,7 +17,7 @@ const LTE: &str = "203.0.113.9:5000";
 struct Fixture {
     _dir: tempfile::TempDir,
     // Kept open like a running hbbs, which holds its WAL database open.
-    _hbbs: SqliteConnection,
+    hbbs: SqliteConnection,
     store: Arc<Store>,
     ingest: Router,
     view: Router,
@@ -71,7 +71,7 @@ async fn fixture(rate: u32) -> Fixture {
         ingest: Ingest::new(store.clone(), rate).router(),
         view: view::View::new(store.clone(), allow, 60).router(),
         store,
-        _hbbs: hbbs,
+        hbbs,
         _dir: dir,
     }
 }
@@ -235,11 +235,39 @@ async fn devices_not_registered_as_vehicles_are_neither_listed_nor_kept() {
     assert_eq!(devices[1]["hostname"], Value::Null);
     assert_eq!(devices[1]["heartbeat_at"], Value::Null);
 
-    // Removing a vehicle drops what it reported.
-    assert_eq!(vehicle(&f.view, "DELETE", LAN, "CAR-1").await, StatusCode::NO_CONTENT);
-    assert_eq!(listed(&f.view).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_vehicle_keeps_its_reports_across_an_id_change_and_loses_them_when_removed() {
+    let mut f = fixture(300).await;
     assert_eq!(vehicle(&f.view, "POST", LAN, "CAR-1").await, StatusCode::NO_CONTENT);
-    assert_eq!(listed(&f.view).await[0]["hostname"], Value::Null);
+    send(&f.ingest, "POST", "/api/sysinfo", LTE, sysinfo("CAR-1", UUID, "nx-01")).await;
+    // What hbbs does on Change ID: same guid, new ID.
+    sqlx::query("update peer set id = 'GJ-1' where id = 'CAR-1'")
+        .execute(&mut f.hbbs)
+        .await
+        .unwrap();
+    let devices = listed(&f.view).await;
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0]["id"], "GJ-1");
+    assert_eq!(devices[0]["hostname"], "nx-01");
+
+    // The old ID is no vehicle any more; say so instead of claiming a removal.
+    let (status, body) =
+        send(&f.view, "DELETE", "/api/vehicles", LAN, json!({"id": "CAR-1"}).to_string()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body.contains("unknown_id"));
+    assert_eq!(listed(&f.view).await.len(), 1);
+
+    assert_eq!(vehicle(&f.view, "DELETE", LAN, "GJ-1").await, StatusCode::NO_CONTENT);
+    assert!(listed(&f.view).await.is_empty());
+    // A report already on its way when the vehicle was removed is not kept.
+    send(&f.ingest, "POST", "/api/sysinfo", LTE, sysinfo("GJ-1", UUID, "nx-01")).await;
+    send(&f.ingest, "POST", "/api/heartbeat", LTE, heartbeat("GJ-1", UUID)).await;
+    assert_eq!(vehicle(&f.view, "POST", LAN, "GJ-1").await, StatusCode::NO_CONTENT);
+    let devices = listed(&f.view).await;
+    assert_eq!(devices[0]["hostname"], Value::Null);
+    assert_eq!(devices[0]["heartbeat_at"], Value::Null);
 }
 
 #[tokio::test]
@@ -270,7 +298,10 @@ async fn a_device_whose_install_script_marked_it_registers_itself_as_a_vehicle()
 #[tokio::test]
 async fn vehicles_are_registered_by_id_from_the_allowed_networks_only() {
     let f = fixture(300).await;
-    assert_eq!(vehicle(&f.view, "POST", LAN, "FAKE-9").await, StatusCode::NOT_FOUND);
+    let (status, body) =
+        send(&f.view, "POST", "/api/vehicles", LAN, json!({"id": "FAKE-9"}).to_string()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body.contains("unknown_id"));
     assert_eq!(vehicle(&f.view, "DELETE", LAN, "FAKE-9").await, StatusCode::NOT_FOUND);
     assert_eq!(vehicle(&f.view, "POST", LTE, "CAR-1").await, StatusCode::FORBIDDEN);
     // What a form on another site could send.

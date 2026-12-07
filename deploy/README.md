@@ -46,6 +46,7 @@ deploy/build.sh        # → a2z/rustdesk-server:<커밋12자리>
 - 등록하지 않은 장치(개인 PC 등)는 ID를 포함해 아무것도 페이지와 `GET /api/devices`에 나오지 않고, 그 장치가 보낸 heartbeat·sysinfo도 저장하지 않는다. 등록된 차량이라도 ID와 UUID가 `peer`와 모두 같은 장치가 보낸 것만 저장한다.
 - 받은 내용은 `db_devices.sqlite3`에 쌓인다. hbbs를 재시작해도 남는다. 차량 등록을 해제하면 그 장치가 보낸 내용도 지운다. 차량 표시가 있는 장치는 해제해도 다음 sysinfo(2분 안) 때 다시 등록되므로, 완전히 빼려면 그 장치에서 `sudo rustdesk --option preset-note ""`로 표시를 지운다.
 - 로그인이 없어서 페이지를 볼 수 있는 사람은 누구나 차량을 등록·해제할 수 있다. 개인 PC의 ID를 아는 사람이 그 ID를 차량으로 등록하면 그 PC의 정보가 보이게 된다.
+- 이전 버전에서 올릴 때는 이미지와 함께 `deploy/docker-compose.devices.yml`도 새 것으로 바꾼다. nginx가 넘기는 경로가 `/api/devices/kind`에서 `/api/vehicles`로 바뀌어서, 예전 파일로는 차량 등록·해제가 404로 막힌다.
 - 구분(차량/사용자 PC)을 표시하던 이전 버전에서 올리면, 차량으로 표시해 둔 장치는 등록된 차량으로 넘어오고 그동안 쌓인 보고는 PC 것이 섞여 있어 모두 지운다. 차량은 heartbeat를 15초, sysinfo를 2분 안에 다시 보낸다.
 - 클라이언트에는 빈 응답(`{}`, `OK`)만 돌려준다. heartbeat 응답에 `strategy`, `disconnect` 같은 키를 넣으면 클라이언트가 그대로 따르므로 넣지 않는다.
 

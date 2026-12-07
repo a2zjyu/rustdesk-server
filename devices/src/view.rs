@@ -91,13 +91,19 @@ impl VehicleId {
 
 type VehicleBody = ContentLengthLimit<Json<VehicleId>, 1024>;
 
-fn changed(what: &str, result: Result<bool, sqlx::Error>) -> StatusCode {
+// The body tells this "no such vehicle" apart from the 404 of a proxy in
+// front that does not route the path.
+fn changed(what: &str, result: Result<bool, sqlx::Error>) -> Response {
     match result {
-        Ok(true) => StatusCode::NO_CONTENT,
-        Ok(false) => StatusCode::NOT_FOUND,
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "unknown_id" })),
+        )
+            .into_response(),
         Err(err) => {
             log::error!("{what} failed: {err}");
-            StatusCode::SERVICE_UNAVAILABLE
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
     }
 }
@@ -108,14 +114,14 @@ fn changed(what: &str, result: Result<bool, sqlx::Error>) -> StatusCode {
 async fn add_vehicle(
     Extension(state): Extension<Arc<View>>,
     ContentLengthLimit(Json(body)): VehicleBody,
-) -> StatusCode {
+) -> Response {
     changed("vehicle add", state.store.add_vehicle(&body.typed()).await)
 }
 
 async fn remove_vehicle(
     Extension(state): Extension<Arc<View>>,
     ContentLengthLimit(Json(body)): VehicleBody,
-) -> StatusCode {
+) -> Response {
     changed("vehicle remove", state.store.remove_vehicle(&body.typed()).await)
 }
 

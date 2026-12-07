@@ -3,11 +3,7 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous},
     ConnectOptions, Row, SqlitePool,
 };
-use std::{
-    collections::{HashMap, HashSet},
-    path::Path,
-    time::Duration,
-};
+use std::{collections::HashMap, path::Path, time::Duration};
 
 const MAX_FIELD_CHARS: usize = 200;
 
@@ -58,10 +54,13 @@ impl Store {
             .max_connections(4)
             .connect_with(own_options)
             .await?;
+        // One row per device registered as a vehicle, with the last thing it
+        // reported. Keyed by the hbbs peer guid, which stays the same when a
+        // device changes its ID. Reports only ever update a row, so a device
+        // that is not registered has nothing stored.
         sqlx::query(
-            "create table if not exists device (
-                id text primary key not null,
-                uuid blob not null,
+            "create table if not exists vehicle (
+                guid blob primary key not null,
                 hostname text,
                 os text,
                 version text,
@@ -77,26 +76,21 @@ impl Store {
         )
         .execute(&own)
         .await?;
-        // The devices an operator registered as vehicles. Keyed by the hbbs peer
-        // guid, which stays the same when a device changes its ID.
-        sqlx::query("create table if not exists vehicle (guid blob primary key not null) without rowid")
-            .execute(&own)
-            .await?;
         // An earlier version kept every device's reports and a vehicle/PC mark.
         // Keep the vehicles, and drop the reports because they include PCs;
         // vehicles send theirs again within minutes.
         let marks = sqlx::query("select 1 from sqlite_master where type = 'table' and name = 'device_kind'")
             .fetch_optional(&own)
             .await?;
+        let mut tx = own.begin().await?;
         if marks.is_some() {
-            let mut tx = own.begin().await?;
             sqlx::query("insert or ignore into vehicle (guid) select guid from device_kind where kind = 'vehicle'")
                 .execute(&mut tx)
                 .await?;
-            sqlx::query("delete from device").execute(&mut tx).await?;
             sqlx::query("drop table device_kind").execute(&mut tx).await?;
-            tx.commit().await?;
         }
+        sqlx::query("drop table if exists device").execute(&mut tx).await?;
+        tx.commit().await?;
         // hbbs may not have created its database yet, so connect on first use.
         let hbbs = SqlitePoolOptions::new()
             .max_connections(2)
@@ -105,35 +99,31 @@ impl Store {
         Ok(Self { own, hbbs })
     }
 
-    /// Whether hbbs has this ID with the same UUID and it is a registered
-    /// vehicle. A device that `declared` itself a vehicle is registered first.
-    pub async fn is_vehicle(&self, id: &str, uuid: &[u8], declared: bool) -> Result<bool, sqlx::Error> {
+    /// The guid of the hbbs peer with this ID, if the UUID is that peer's too.
+    pub async fn reporter(&self, id: &str, uuid: &[u8]) -> Result<Option<Vec<u8>>, sqlx::Error> {
         if uuid.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         let row = sqlx::query("select guid, uuid from peer where id = ?")
             .bind(id)
             .fetch_optional(&self.hbbs)
             .await?;
         let Some(row) = row else {
-            return Ok(false);
+            return Ok(None);
         };
         if row.try_get::<Vec<u8>, _>("uuid")? != uuid {
-            return Ok(false);
+            return Ok(None);
         }
-        let guid: Vec<u8> = row.try_get("guid")?;
-        if declared {
-            sqlx::query("insert or ignore into vehicle (guid) values (?)")
-                .bind(guid)
-                .execute(&self.own)
-                .await?;
-            return Ok(true);
-        }
-        let vehicle = sqlx::query("select 1 from vehicle where guid = ?")
+        Ok(Some(row.try_get("guid")?))
+    }
+
+    /// Registers a peer as a vehicle. Does nothing if it already is one.
+    pub async fn register(&self, guid: &[u8]) -> Result<(), sqlx::Error> {
+        sqlx::query("insert or ignore into vehicle (guid) values (?)")
             .bind(guid)
-            .fetch_optional(&self.own)
+            .execute(&self.own)
             .await?;
-        Ok(vehicle.is_some())
+        Ok(())
     }
 
     async fn peer_guid(&self, id: &str) -> Result<Option<Vec<u8>>, sqlx::Error> {
@@ -144,100 +134,59 @@ impl Store {
         row.map(|row| row.try_get(0)).transpose()
     }
 
-    /// Registers a device as a vehicle. Returns false if hbbs has no such ID.
+    /// Registers the device with this ID as a vehicle. Returns false if hbbs
+    /// has no such ID.
     pub async fn add_vehicle(&self, id: &str) -> Result<bool, sqlx::Error> {
         let Some(guid) = self.peer_guid(id).await? else {
             return Ok(false);
         };
-        sqlx::query("insert or ignore into vehicle (guid) values (?)")
-            .bind(guid)
-            .execute(&self.own)
-            .await?;
+        self.register(&guid).await?;
         Ok(true)
     }
 
     /// Takes a device off the vehicles, along with what it reported. Returns
-    /// false if hbbs has no such ID.
+    /// false if it was not one.
     pub async fn remove_vehicle(&self, id: &str) -> Result<bool, sqlx::Error> {
         let Some(guid) = self.peer_guid(id).await? else {
             return Ok(false);
         };
-        let mut tx = self.own.begin().await?;
-        sqlx::query("delete from vehicle where guid = ?")
+        let removed = sqlx::query("delete from vehicle where guid = ?")
             .bind(guid)
-            .execute(&mut tx)
+            .execute(&self.own)
             .await?;
-        sqlx::query("delete from device where id = ?")
-            .bind(id)
-            .execute(&mut tx)
-            .await?;
-        tx.commit().await?;
-        Ok(true)
+        Ok(removed.rows_affected() > 0)
     }
 
+    /// Stores a heartbeat. Nothing is stored unless the peer is a vehicle.
     pub async fn record_heartbeat(
         &self,
-        id: &str,
-        uuid: &[u8],
+        guid: &[u8],
         ip: &str,
         ver: i64,
         conns: i64,
         now: i64,
     ) -> Result<(), sqlx::Error> {
-        let mut tx = self.own.begin().await?;
-        // The ID now belongs to another machine: drop what the old one reported.
-        sqlx::query("delete from device where id = ? and uuid <> ?")
-            .bind(id)
-            .bind(uuid)
-            .execute(&mut tx)
-            .await?;
         sqlx::query(
-            "insert into device (id, uuid, heartbeat_at, heartbeat_ip, ver, conns)
-             values (?, ?, ?, ?, ?, ?)
-             on conflict(id) do update set
-                heartbeat_at = excluded.heartbeat_at,
-                heartbeat_ip = excluded.heartbeat_ip,
-                ver = excluded.ver,
-                conns = excluded.conns",
+            "update vehicle set heartbeat_at = ?, heartbeat_ip = ?, ver = ?, conns = ?
+             where guid = ?",
         )
-        .bind(id)
-        .bind(uuid)
         .bind(now)
         .bind(ip)
         .bind(ver)
         .bind(conns)
-        .execute(&mut tx)
+        .bind(guid)
+        .execute(&self.own)
         .await?;
-        tx.commit().await
+        Ok(())
     }
 
-    pub async fn record_sysinfo(
-        &self,
-        id: &str,
-        uuid: &[u8],
-        info: &SysInfo,
-        now: i64,
-    ) -> Result<(), sqlx::Error> {
-        let mut tx = self.own.begin().await?;
-        sqlx::query("delete from device where id = ? and uuid <> ?")
-            .bind(id)
-            .bind(uuid)
-            .execute(&mut tx)
-            .await?;
+    /// Stores a sysinfo. Nothing is stored unless the peer is a vehicle.
+    pub async fn record_sysinfo(&self, guid: &[u8], info: &SysInfo, now: i64) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "insert into device (id, uuid, hostname, os, version, username, cpu, memory, sysinfo_at)
-             values (?, ?, ?, ?, ?, ?, ?, ?, ?)
-             on conflict(id) do update set
-                hostname = excluded.hostname,
-                os = excluded.os,
-                version = excluded.version,
-                username = excluded.username,
-                cpu = excluded.cpu,
-                memory = excluded.memory,
-                sysinfo_at = excluded.sysinfo_at",
+            "update vehicle set hostname = ?, os = ?, version = ?, username = ?, cpu = ?,
+                memory = ?, sysinfo_at = ?
+             where guid = ?",
         )
-        .bind(id)
-        .bind(uuid)
         .bind(clip(&info.hostname))
         .bind(clip(&info.os))
         .bind(clip(&info.version))
@@ -245,86 +194,66 @@ impl Store {
         .bind(clip(&info.cpu))
         .bind(clip(&info.memory))
         .bind(now)
-        .execute(&mut tx)
+        .bind(guid)
+        .execute(&self.own)
         .await?;
-        tx.commit().await
+        Ok(())
     }
 
-    /// The hbbs peers registered as vehicles, with what that same machine (ID
-    /// and UUID both matching) reported here. Other peers are left out entirely.
+    /// The hbbs peers registered as vehicles, with what each reported here.
+    /// Other peers are left out entirely.
     pub async fn list(&self, now: i64, online_secs: i64) -> Result<Vec<Device>, sqlx::Error> {
-        let mut reported = HashMap::new();
+        let mut vehicles = HashMap::new();
         let rows = sqlx::query(
-            "select id, uuid, hostname, os, version, username, cpu, memory,
+            "select guid, hostname, os, version, username, cpu, memory,
                     sysinfo_at, heartbeat_at, heartbeat_ip, ver, conns
-             from device",
+             from vehicle",
         )
         .fetch_all(&self.own)
         .await?;
         for row in rows {
-            reported.insert(row.try_get::<String, _>("id")?, row);
-        }
-        let mut vehicles: HashSet<Vec<u8>> = HashSet::new();
-        for row in sqlx::query("select guid from vehicle").fetch_all(&self.own).await? {
-            vehicles.insert(row.try_get("guid")?);
+            vehicles.insert(row.try_get::<Vec<u8>, _>("guid")?, row);
         }
         let peers = sqlx::query(
-            "select guid, id, uuid, cast(created_at as text) as created_at, info
+            "select guid, id, cast(created_at as text) as created_at, info
              from peer order by id",
         )
         .fetch_all(&self.hbbs)
         .await?;
         let mut devices = Vec::with_capacity(vehicles.len());
         for peer in peers {
-            if !vehicles.contains(&peer.try_get::<Vec<u8>, _>("guid")?) {
+            let Some(row) = vehicles.get(&peer.try_get::<Vec<u8>, _>("guid")?) else {
                 continue;
-            }
-            let id: String = peer.try_get("id")?;
-            let uuid: Vec<u8> = peer.try_get("uuid")?;
+            };
             let created_at: Option<String> = peer.try_get("created_at")?;
             let info: String = peer.try_get("info")?;
-            let mut device = Device {
+            let heartbeat_at: Option<i64> = row.try_get("heartbeat_at")?;
+            let online = heartbeat_at.map(|at| now - at <= online_secs).unwrap_or(false);
+            devices.push(Device {
+                id: peer.try_get("id")?,
                 created_at: created_at
                     .map(|t| format!("{}Z", t.replacen(' ', "T", 1)))
                     .unwrap_or_default(),
                 ip: registered_ip(&info),
-                id,
-                hostname: None,
-                os: None,
-                version: None,
-                username: None,
-                cpu: None,
-                memory: None,
-                sysinfo_at: None,
-                heartbeat_at: None,
-                heartbeat_ip: None,
-                conns: 0,
-                online: false,
-            };
-            if let Some(row) = reported.get(&device.id) {
-                if row.try_get::<Vec<u8>, _>("uuid")? == uuid {
-                    device.hostname = text(row, "hostname")?;
-                    device.os = text(row, "os")?;
-                    device.username = text(row, "username")?;
-                    device.cpu = text(row, "cpu")?;
-                    device.memory = text(row, "memory")?;
-                    device.sysinfo_at = row.try_get("sysinfo_at")?;
-                    device.heartbeat_at = row.try_get("heartbeat_at")?;
-                    device.heartbeat_ip = text(row, "heartbeat_ip")?;
-                    device.version = match text(row, "version")? {
-                        Some(version) => Some(version),
-                        None => row.try_get::<Option<i64>, _>("ver")?.and_then(version_text),
-                    };
-                    device.online = device
-                        .heartbeat_at
-                        .map(|at| now - at <= online_secs)
-                        .unwrap_or(false);
-                    if device.online {
-                        device.conns = row.try_get::<Option<i64>, _>("conns")?.unwrap_or(0);
-                    }
-                }
-            }
-            devices.push(device);
+                hostname: text(row, "hostname")?,
+                os: text(row, "os")?,
+                version: match text(row, "version")? {
+                    Some(version) => Some(version),
+                    None => row.try_get::<Option<i64>, _>("ver")?.and_then(version_text),
+                },
+                username: text(row, "username")?,
+                cpu: text(row, "cpu")?,
+                memory: text(row, "memory")?,
+                sysinfo_at: row.try_get("sysinfo_at")?,
+                heartbeat_at,
+                heartbeat_ip: text(row, "heartbeat_ip")?,
+                conns: if online {
+                    row.try_get::<Option<i64>, _>("conns")?.unwrap_or(0)
+                } else {
+                    0
+                },
+                online,
+            });
         }
         Ok(devices)
     }

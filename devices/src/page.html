@@ -230,8 +230,11 @@ async function changeVehicle(method, id) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ id }),
   });
-  if (!res.ok && res.status !== 404) throw new Error("HTTP " + res.status);
-  return res.ok;
+  if (res.ok) return true;
+  // Only the service's own "no such vehicle"; a proxy's 404 is a failure.
+  const body = res.status === 404 ? await res.json().catch(() => null) : null;
+  if (body && body.error === "unknown_id") return false;
+  throw new Error("HTTP " + res.status);
 }
 
 async function addVehicle(e) {
@@ -254,9 +257,11 @@ async function addVehicle(e) {
 
 async function removeVehicle(d) {
   try {
-    await changeVehicle("DELETE", d.id);
+    const removed = await changeVehicle("DELETE", d.id);
     open.delete(d.id);
-    $("add-msg").textContent = d.id + " 등록 해제됨. 차량 표시가 있는 장치는 다음 보고 때 다시 등록됩니다.";
+    $("add-msg").textContent = removed
+      ? d.id + " 등록 해제됨. 차량 표시가 있는 장치는 다음 보고 때 다시 등록됩니다."
+      : d.id + "은(는) 이제 목록에 없는 ID입니다(ID가 바뀌었을 수 있음). 목록을 새로 고쳤습니다.";
     await load();
   } catch (err) {
     showError(d.id + "의 등록을 해제하지 못했습니다 (" + err.message + ").");
