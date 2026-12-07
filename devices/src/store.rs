@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous},
     ConnectOptions, Row, SqlitePool,
@@ -22,9 +22,27 @@ pub struct SysInfo {
     pub memory: String,
 }
 
+/// What an operator marked a device as on the list page.
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Vehicle,
+    Pc,
+}
+
+impl Kind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Kind::Vehicle => "vehicle",
+            Kind::Pc => "pc",
+        }
+    }
+}
+
 #[derive(Serialize, Debug)]
 pub struct Device {
     pub id: String,
+    pub kind: Option<String>,
     pub created_at: String,
     pub ip: String,
     pub hostname: Option<String>,
@@ -69,6 +87,15 @@ impl Store {
                 heartbeat_ip text,
                 ver integer,
                 conns integer
+            ) without rowid",
+        )
+        .execute(&own)
+        .await?;
+        // Keyed by the hbbs peer guid, which stays the same when a device changes its ID.
+        sqlx::query(
+            "create table if not exists device_kind (
+                guid blob primary key not null,
+                kind text not null
             ) without rowid",
         )
         .execute(&own)
@@ -170,6 +197,38 @@ impl Store {
         tx.commit().await
     }
 
+    /// Marks a registered device, or clears the mark with `None`. Returns
+    /// false if hbbs has no such ID.
+    pub async fn set_kind(&self, id: &str, kind: Option<Kind>) -> Result<bool, sqlx::Error> {
+        let row = sqlx::query("select guid from peer where id = ?")
+            .bind(id)
+            .fetch_optional(&self.hbbs)
+            .await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let guid: Vec<u8> = row.try_get(0)?;
+        match kind {
+            Some(kind) => {
+                sqlx::query(
+                    "insert into device_kind (guid, kind) values (?, ?)
+                     on conflict(guid) do update set kind = excluded.kind",
+                )
+                .bind(guid)
+                .bind(kind.as_str())
+                .execute(&self.own)
+                .await?
+            }
+            None => {
+                sqlx::query("delete from device_kind where guid = ?")
+                    .bind(guid)
+                    .execute(&self.own)
+                    .await?
+            }
+        };
+        Ok(true)
+    }
+
     /// Every peer hbbs knows, with what that same machine (ID and UUID both
     /// matching) reported here.
     pub async fn list(&self, now: i64, online_secs: i64) -> Result<Vec<Device>, sqlx::Error> {
@@ -184,13 +243,22 @@ impl Store {
         for row in rows {
             reported.insert(row.try_get::<String, _>("id")?, row);
         }
+        let mut kinds: HashMap<Vec<u8>, String> = HashMap::new();
+        let rows = sqlx::query("select guid, kind from device_kind")
+            .fetch_all(&self.own)
+            .await?;
+        for row in rows {
+            kinds.insert(row.try_get("guid")?, row.try_get("kind")?);
+        }
         let peers = sqlx::query(
-            "select id, uuid, cast(created_at as text) as created_at, info from peer order by id",
+            "select guid, id, uuid, cast(created_at as text) as created_at, info
+             from peer order by id",
         )
         .fetch_all(&self.hbbs)
         .await?;
         let mut devices = Vec::with_capacity(peers.len());
         for peer in peers {
+            let guid: Vec<u8> = peer.try_get("guid")?;
             let id: String = peer.try_get("id")?;
             let uuid: Vec<u8> = peer.try_get("uuid")?;
             let created_at: Option<String> = peer.try_get("created_at")?;
@@ -200,6 +268,7 @@ impl Store {
                     .map(|t| format!("{}Z", t.replacen(' ', "T", 1)))
                     .unwrap_or_default(),
                 ip: registered_ip(&info),
+                kind: kinds.remove(&guid),
                 id,
                 hostname: None,
                 os: None,

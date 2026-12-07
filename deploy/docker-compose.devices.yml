@@ -63,6 +63,9 @@ configs:
           location = /api/devices {
               proxy_pass $$devices;
           }
+          location = /api/devices/kind {
+              proxy_pass $$devices;
+          }
           location / {
               return 404;
           }

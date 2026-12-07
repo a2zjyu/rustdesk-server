@@ -36,11 +36,12 @@ deploy/build.sh        # → a2z/rustdesk-server:<커밋12자리>
 | 리스너 | 기본 주소 | 하는 일 | 열어 줄 범위 |
 |---|---|---|---|
 | 수집 `--ingest` | `0.0.0.0:21114` | 클라이언트가 보내는 `POST /api/heartbeat`, `POST /api/sysinfo`만 받는다 | 차량이 LTE로 들어오므로 외부 |
-| 조회 `--view` | `127.0.0.1:21120` | 장치 목록 페이지(`/`)와 `GET /api/devices` | 사내망만 (nginx를 거침) |
+| 조회 `--view` | `127.0.0.1:21120` | 장치 목록 페이지(`/`), `GET /api/devices`, 구분 저장 `POST /api/devices/kind` | 사내망만 (nginx를 거침) |
 
 - 클라이언트는 API 서버 설정이 비어 있으면 `http://<ID 서버>:21114`로 15초마다 heartbeat를 보낸다. 클라이언트 설정은 바꾸지 않는다.
 - 목록은 hbbs의 `peer` 테이블(`db_v2.sqlite3`, 읽기 전용으로 엶)이 기준이다. ID와 UUID가 `peer`와 모두 같은 장치가 보낸 것만 저장하므로, 등록되지 않은 ID로 보낸 요청은 목록에 나타나지 않는다.
 - 받은 내용은 `db_devices.sqlite3`에 쌓인다. hbbs를 재시작해도 남는다.
+- 목록의 "구분" 칸에서 장치를 차량 또는 사용자 PC로 표시해 둘 수 있다. 표시는 `db_devices.sqlite3`에 hbbs `peer`의 guid 기준으로 저장하므로 장치 ID를 바꿔도 남는다. 로그인이 없어서 페이지를 볼 수 있는 사람은 누구나 바꿀 수 있다.
 - 클라이언트에는 빈 응답(`{}`, `OK`)만 돌려준다. heartbeat 응답에 `strategy`, `disconnect` 같은 키를 넣으면 클라이언트가 그대로 따르므로 넣지 않는다.
 
 ### compose
@@ -54,7 +55,7 @@ docker compose -f docker-compose.yml -f <레포>/deploy/docker-compose.devices.y
 ```
 
 - 두 값은 compose 폴더의 `.env`에 적어 두어도 된다. `DEVICES_PAGE_ADDR`를 주지 않으면 `127.0.0.1:8080`에만 열려 서버 자신만 볼 수 있다.
-- 조회 페이지는 nginx를 거쳐서만 들어온다. `hbbs-devices`의 21120은 호스트에 게시하지 않고, nginx가 compose 네트워크 안에서 `/`와 `/api/devices`만 넘긴다.
+- 조회 페이지는 nginx를 거쳐서만 들어온다. `hbbs-devices`의 21120은 호스트에 게시하지 않고, nginx가 compose 네트워크 안에서 `/`, `/api/devices`, `/api/devices/kind`만 넘긴다.
 - 사내망 제한은 nginx의 `allow`/`deny`가 맡는다(기본값: 루프백과 사설 대역, 나머지는 403). 사내 대역이 정해져 있으면 파일에서 그 대역만 남긴다. nginx 뒤에서는 `hbbs-devices`가 보는 접속 주소가 nginx 컨테이너라서 `--view-allow`는 걸러 주지 못한다.
 - 수집(21114)은 nginx를 거치지 않고 `hbbs-devices`가 직접 받는다. 주소 하나(IPv6는 /64)당 10초에 300건(`--rate`), 본문 8KB까지다.
 - `hbbs-devices`는 `hbbs`와 같은 설정(비root 1001, 읽기 전용, `./data:/root`)으로 뜬다. `./data`는 읽기 전용으로 마운트하지 않는다. `db_devices.sqlite3`를 여기에 쓰고, WAL 모드인 hbbs DB를 읽을 때도 `-shm` 파일에 접근해야 한다.

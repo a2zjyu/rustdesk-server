@@ -53,7 +53,7 @@ async fn fixture(rate: u32) -> Fixture {
         ("g2", "CAR-2", b"machine-uuid-2".as_slice(), r#"{"ip":"2001:db8::1"}"#),
     ] {
         sqlx::query("insert into peer (guid, id, uuid, pk, info) values (?, ?, ?, 'pk', ?)")
-            .bind(guid)
+            .bind(guid.as_bytes())
             .bind(id)
             .bind(uuid)
             .bind(info)
@@ -77,11 +77,22 @@ async fn fixture(rate: u32) -> Fixture {
 }
 
 async fn send(app: &Router, method: &str, path: &str, from: &str, body: String) -> (StatusCode, String) {
+    send_as(app, method, path, from, "application/json", body).await
+}
+
+async fn send_as(
+    app: &Router,
+    method: &str,
+    path: &str,
+    from: &str,
+    content_type: &str,
+    body: String,
+) -> (StatusCode, String) {
     let from: SocketAddr = from.parse().unwrap();
     let request = Request::builder()
         .method(method)
         .uri(path)
-        .header("content-type", "application/json")
+        .header("content-type", content_type)
         .header("content-length", body.len())
         .extension(ConnectInfo(from))
         .body(Body::from(body))
@@ -193,4 +204,39 @@ async fn device_list_is_refused_outside_the_allowed_networks() {
             StatusCode::FORBIDDEN
         );
     }
+}
+
+#[tokio::test]
+async fn marks_a_device_as_vehicle_or_pc() {
+    let f = fixture(300).await;
+    let mark = |from: &'static str, body: Value| {
+        send(&f.view, "POST", "/api/devices/kind", from, body.to_string())
+    };
+    // CAR-2 never reported; it can still be marked.
+    assert_eq!(mark(LAN, json!({"id": "CAR-2", "kind": "vehicle"})).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(mark(LAN, json!({"id": "CAR-1", "kind": "pc"})).await.0, StatusCode::NO_CONTENT);
+    let devices = listed(&f.view).await;
+    assert_eq!(devices[0]["kind"], "pc");
+    assert_eq!(devices[1]["kind"], "vehicle");
+
+    assert_eq!(mark(LAN, json!({"id": "CAR-1", "kind": null})).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(listed(&f.view).await[0]["kind"], Value::Null);
+
+    assert_eq!(mark(LAN, json!({"id": "FAKE-9", "kind": "pc"})).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        mark(LAN, json!({"id": "CAR-2", "kind": "truck"})).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(mark(LTE, json!({"id": "CAR-2", "kind": "pc"})).await.0, StatusCode::FORBIDDEN);
+    // What a form on another site could send.
+    let form = send_as(
+        &f.view,
+        "POST",
+        "/api/devices/kind",
+        LAN,
+        "text/plain",
+        json!({"id": "CAR-2", "kind": "pc"}).to_string(),
+    );
+    assert_eq!(form.await.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(listed(&f.view).await[1]["kind"], "vehicle");
 }

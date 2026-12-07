@@ -1,13 +1,18 @@
-use crate::{ingest::canonical, store::Store, unix_now};
+use crate::{
+    ingest::canonical,
+    store::{Kind, Store},
+    unix_now,
+};
 use axum::{
-    extract::{ConnectInfo, Extension},
+    extract::{ConnectInfo, ContentLengthLimit, Extension},
     http::{header, Request, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use ipnetwork::IpNetwork;
+use serde::Deserialize;
 use std::{net::SocketAddr, sync::Arc};
 
 pub const DEFAULT_ALLOW: &str = "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7";
@@ -34,6 +39,7 @@ impl View {
         Router::new()
             .route("/", get(page))
             .route("/api/devices", get(devices))
+            .route("/api/devices/kind", post(set_kind))
             .layer(middleware::from_fn(guard))
             .layer(Extension(self.clone()))
     }
@@ -73,6 +79,29 @@ async fn page() -> Response {
         Html(PAGE),
     )
         .into_response()
+}
+
+#[derive(Deserialize)]
+struct KindUpdate {
+    id: String,
+    kind: Option<Kind>,
+}
+
+// `Json` refuses any content type but application/json. A page on another
+// site cannot send that here without a CORS preflight, which is never
+// answered, so a form or script elsewhere cannot change marks.
+async fn set_kind(
+    Extension(state): Extension<Arc<View>>,
+    ContentLengthLimit(Json(update)): ContentLengthLimit<Json<KindUpdate>, 1024>,
+) -> StatusCode {
+    match state.store.set_kind(&update.id, update.kind).await {
+        Ok(true) => StatusCode::NO_CONTENT,
+        Ok(false) => StatusCode::NOT_FOUND,
+        Err(err) => {
+            log::error!("device mark failed: {err}");
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    }
 }
 
 async fn devices(Extension(state): Extension<Arc<View>>) -> Response {

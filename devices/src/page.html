@@ -36,11 +36,17 @@ h1 { font-size: 20px; margin: 0; }
 }
 .filters button b { font-variant-numeric: tabular-nums; margin-left: 4px; }
 .filters button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.filters .sep { width: 1px; align-self: stretch; background: var(--line); margin: 0 4px; }
+select.kind {
+  font: inherit; font-size: 13px; color: var(--text); background: var(--panel);
+  border: 1px solid var(--line); border-radius: 6px; padding: 2px 4px; cursor: pointer;
+}
+select.kind.unset { color: var(--muted); }
 #q {
   font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line);
   border-radius: 8px; padding: 6px 10px; flex: 1 1 220px; max-width: 360px; margin-left: auto;
 }
-button:focus-visible, #q:focus-visible, th:focus-visible, tr:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+button:focus-visible, #q:focus-visible, th:focus-visible, tr:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 #error { display: none; background: var(--err-bg); color: var(--err); border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; }
 .wrap { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; white-space: nowrap; }
@@ -77,7 +83,7 @@ footer { margin-top: 12px; color: var(--muted); font-size: 12px; }
   <div id="error" role="alert"></div>
   <div class="bar">
     <div class="filters" id="filters"></div>
-    <input id="q" type="search" placeholder="ID, 호스트명, OS, IP 검색" aria-label="장치 검색" autocomplete="off">
+    <input id="q" type="search" placeholder="ID, 구분, 호스트명, OS, IP 검색" aria-label="장치 검색" autocomplete="off">
   </div>
   <div class="wrap">
     <table>
@@ -93,6 +99,7 @@ const REFRESH_MS = 15000;
 const COLUMNS = [
   { key: "state", label: "상태" },
   { key: "id", label: "ID" },
+  { key: "kind", label: "구분" },
   { key: "hostname", label: "호스트명" },
   { key: "os", label: "OS" },
   { key: "version", label: "버전" },
@@ -106,9 +113,14 @@ const STATES = {
   none: { label: "보고 없음", rank: 2 },
 };
 const FILTERS = [["all", "전체"], ["online", "온라인"], ["offline", "오프라인"], ["none", "보고 없음"]];
+const KINDS = { vehicle: { label: "차량", rank: 0 }, pc: { label: "사용자 PC", rank: 1 } };
+const KIND_FILTERS = [["vehicle", "차량"], ["pc", "사용자 PC"], ["unset", "미지정"]];
 
 let data = { now: 0, online_secs: 60, devices: [] };
 let filter = "all";
+let kindFilter = null;
+let fetchedAt = "";
+let deferred = 0;
 let sort = { key: "state", dir: 1 };
 const open = new Set();
 const $ = (id) => document.getElementById(id);
@@ -123,6 +135,10 @@ function el(tag, props, ...children) {
 function stateOf(d) {
   if (d.online) return "online";
   return d.heartbeat_at ? "offline" : "none";
+}
+
+function kindOf(d) {
+  return KINDS[d.kind] ? d.kind : "unset";
 }
 
 function ago(at) {
@@ -147,6 +163,7 @@ function localTime(ms) {
 function sortValue(d, key) {
   if (key === "state") return STATES[stateOf(d)].rank;
   if (key === "heartbeat_at") return d.heartbeat_at || 0;
+  if (key === "kind") return KINDS[d.kind] ? KINDS[d.kind].rank : 2;
   return (d[key] || "").toString().toLowerCase();
 }
 
@@ -154,8 +171,10 @@ function visible() {
   const q = $("q").value.trim().toLowerCase();
   const list = data.devices.filter((d) => {
     if (filter !== "all" && stateOf(d) !== filter) return false;
+    if (kindFilter && kindOf(d) !== kindFilter) return false;
     if (!q) return true;
-    return [d.id, d.hostname, d.os, d.version, d.ip, d.heartbeat_ip, d.username]
+    const kind = KINDS[d.kind] ? KINDS[d.kind].label : "미지정";
+    return [d.id, kind, d.hostname, d.os, d.version, d.ip, d.heartbeat_ip, d.username]
       .some((v) => v && v.toLowerCase().includes(q));
   });
   list.sort((a, b) => {
@@ -184,15 +203,55 @@ function renderHead() {
 }
 
 function renderFilters() {
-  const counts = { all: data.devices.length, online: 0, offline: 0, none: 0 };
-  for (const d of data.devices) counts[stateOf(d)]++;
+  const counts = { all: data.devices.length, online: 0, offline: 0, none: 0, vehicle: 0, pc: 0, unset: 0 };
+  for (const d of data.devices) { counts[stateOf(d)]++; counts[kindOf(d)]++; }
   const box = $("filters");
   box.replaceChildren();
-  for (const [key, label] of FILTERS) {
+  const chip = (key, label, pressed, pick) => {
     const button = el("button", { type: "button" }, label, el("b", { textContent: counts[key] }));
-    button.setAttribute("aria-pressed", String(filter === key));
-    button.addEventListener("click", () => { filter = key; render(); });
+    button.setAttribute("aria-pressed", String(pressed));
+    button.addEventListener("click", () => { pick(); render(); });
     box.append(button);
+  };
+  for (const [key, label] of FILTERS) chip(key, label, filter === key, () => { filter = key; });
+  box.append(el("span", { className: "sep" }));
+  // A second press on the same kind clears it.
+  for (const [key, label] of KIND_FILTERS) {
+    chip(key, label, kindFilter === key, () => { kindFilter = kindFilter === key ? null : key; });
+  }
+}
+
+function kindSelect(d) {
+  const select = el("select", { className: "kind" + (KINDS[d.kind] ? "" : " unset") });
+  select.setAttribute("aria-label", d.id + " 구분");
+  select.append(el("option", { value: "", textContent: "미지정" }));
+  for (const [key, kind] of Object.entries(KINDS)) select.append(el("option", { value: key, textContent: kind.label }));
+  select.value = KINDS[d.kind] ? d.kind : "";
+  // Keep clicks and keys on the select from opening the row's detail.
+  for (const type of ["click", "keydown"]) select.addEventListener(type, (e) => e.stopPropagation());
+  select.addEventListener("change", () => saveKind(d, select.value || null));
+  select.addEventListener("blur", () => setTimeout(() => { if (deferred) { deferred = 0; render(); } }, 0));
+  return select;
+}
+
+async function saveKind(d, kind) {
+  try {
+    const res = await fetch("api/devices/kind", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: d.id, kind }),
+    });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    // The list may have been refreshed while the select was open.
+    const current = data.devices.find((x) => x.id === d.id);
+    if (current) current.kind = kind;
+    $("error").style.display = "none";
+    deferred = 0;
+    render();
+  } catch (err) {
+    $("error").textContent = d.id + "의 구분을 저장하지 못했습니다 (" + err.message + ").";
+    $("error").style.display = "block";
+    renderRows();
   }
 }
 
@@ -227,6 +286,7 @@ function renderRows() {
     const tr = el("tr", { className: "device", tabIndex: 0 },
       stateCell,
       el("td", { className: "id", textContent: d.id }),
+      el("td", null, kindSelect(d)),
       el("td", { textContent: d.hostname || "—" }),
       el("td", { className: "os", textContent: d.os || "—", title: d.os || "" }),
       el("td", { className: "num", textContent: d.version || "—" }),
@@ -247,6 +307,7 @@ function render() {
   renderHead();
   renderFilters();
   renderRows();
+  if (fetchedAt) $("updated").textContent = "갱신 " + fetchedAt;
   $("note").textContent = "온라인: 마지막 신호가 " + data.online_secs + "초 이내인 장치. "
     + "보고 없음: hbbs에는 등록됐지만 21114 포트로 신호를 보낸 적이 없는 장치.";
 }
@@ -256,8 +317,16 @@ async function load() {
     const res = await fetch("api/devices", { cache: "no-store" });
     if (!res.ok) throw new Error("HTTP " + res.status);
     data = await res.json();
+    fetchedAt = clock(new Date());
     $("error").style.display = "none";
-    $("updated").textContent = "갱신 " + clock(new Date());
+    // Rebuilding the rows would close a select the user has open, so wait
+    // until it loses focus, but for two refreshes at most.
+    const active = document.activeElement;
+    if (active && active.classList.contains("kind") && deferred < 2) {
+      deferred++;
+      return;
+    }
+    deferred = 0;
     render();
   } catch (err) {
     $("error").textContent = "장치 목록을 불러오지 못했습니다 (" + err.message + "). 마지막으로 받은 내용을 보여 줍니다.";
