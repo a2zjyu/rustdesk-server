@@ -28,6 +28,9 @@ const MAX_UUID_BYTES: usize = 64;
 const MAX_TRACKED_SOURCES: usize = 100_000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const WARN_INTERVAL_SECS: i64 = 60;
+// The vehicle install script sets the client option `preset-note` to this, and
+// the client sends that option along with its sysinfo.
+const VEHICLE_NOTE: &str = "vehicle";
 pub const RATE_WINDOW: Duration = Duration::from_secs(10);
 
 pub struct Ingest {
@@ -67,6 +70,8 @@ struct SysInfoReport {
     cpu: String,
     #[serde(default)]
     memory: String,
+    #[serde(default, rename = "preset-note")]
+    note: String,
 }
 
 impl Ingest {
@@ -102,8 +107,9 @@ impl Ingest {
         *n <= self.max_per_window
     }
 
-    /// The UUID bytes if hbbs has this ID registered with the same UUID.
-    async fn registered_uuid(&self, id: &str, uuid: &str) -> Option<Vec<u8>> {
+    /// The guid of the hbbs peer that sent a report: the ID must be registered
+    /// in hbbs with the same UUID.
+    async fn reporter(&self, id: &str, uuid: &str) -> Option<Vec<u8>> {
         if id.is_empty() || id.len() > MAX_ID_BYTES {
             return None;
         }
@@ -111,9 +117,8 @@ impl Ingest {
         if uuid.len() > MAX_UUID_BYTES {
             return None;
         }
-        match self.store.is_registered(id, &uuid).await {
-            Ok(true) => Some(uuid),
-            Ok(false) => None,
+        match self.store.reporter(id, &uuid).await {
+            Ok(guid) => guid,
             Err(err) => {
                 self.warn("peer lookup", &err);
                 None
@@ -180,12 +185,13 @@ async fn heartbeat(
     let Ok(report) = serde_json::from_slice::<Heartbeat>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if let Some(uuid) = state.registered_uuid(&report.id, &report.uuid).await {
+    if let Some(guid) = state.reporter(&report.id, &report.uuid).await {
         let ip = canonical(addr.ip()).to_string();
         let conns = report.conns.len() as i64;
+        // Kept only if the device is a registered vehicle.
         if let Err(err) = state
             .store
-            .record_heartbeat(&report.id, &uuid, &ip, report.ver, conns, unix_now())
+            .record_heartbeat(&guid, &ip, report.ver, conns, unix_now())
             .await
         {
             state.warn("heartbeat write", &err);
@@ -193,7 +199,7 @@ async fn heartbeat(
     }
     // The client applies "strategy", "disconnect", "sysinfo" and "modified_at"
     // from this reply to itself. This service only observes, so the reply stays
-    // empty, and is the same whether or not the device is known.
+    // empty, and is the same whether or not the report is kept.
     Json(serde_json::json!({})).into_response()
 }
 
@@ -204,7 +210,12 @@ async fn sysinfo(
     let Ok(report) = serde_json::from_slice::<SysInfoReport>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if let Some(uuid) = state.registered_uuid(&report.id, &report.uuid).await {
+    if let Some(guid) = state.reporter(&report.id, &report.uuid).await {
+        if report.note.trim() == VEHICLE_NOTE {
+            if let Err(err) = state.store.register(&guid).await {
+                state.warn("vehicle registration", &err);
+            }
+        }
         let info = SysInfo {
             hostname: report.hostname,
             os: report.os,
@@ -213,11 +224,8 @@ async fn sysinfo(
             cpu: report.cpu,
             memory: report.memory,
         };
-        if let Err(err) = state
-            .store
-            .record_sysinfo(&report.id, &uuid, &info, unix_now())
-            .await
-        {
+        // Kept only if the device is a registered vehicle.
+        if let Err(err) = state.store.record_sysinfo(&guid, &info, unix_now()).await {
             state.warn("sysinfo write", &err);
         }
     }
