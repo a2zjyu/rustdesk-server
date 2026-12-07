@@ -1,0 +1,22 @@
+[package]
+name = "hbbs-devices"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+axum = "0.5"
+hyper = { version = "0.14", features = ["server", "tcp", "http1", "runtime"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal"] }
+sqlx = { version = "0.6", default-features = false, features = ["runtime-tokio-rustls", "sqlite"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+base64 = "0.13"
+clap = "2"
+ipnetwork = "0.20"
+log = "0.4"
+flexi_logger = "0.22"
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.4", features = ["util"] }

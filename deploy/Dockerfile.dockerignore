@@ -8,6 +8,7 @@
 !db_v2.sqlite3
 !src
 !libs
+!devices
 !tests
 **/target
 **/.git

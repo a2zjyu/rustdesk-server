@@ -1,6 +1,6 @@
 # 사내 RustDesk 서버(포크) 이미지 빌드 - 레지스트리 없이 서버에서 직접 빌드
 #   소스: 이 레포 (https://github.com/a2zjyu/rustdesk-server), 빌드 컨텍스트는 레포 루트
-#   결과: FROM scratch 에 정적 링크된 hbbs/hbbr 만 담음 (공식 classic 이미지와 같은 구조)
+#   결과: FROM scratch 에 정적 링크된 hbbs/hbbr/hbbs-devices 만 담음 (공식 classic 이미지와 같은 구조)
 #   빌드: deploy/build.sh  (태그 a2z/rustdesk-server:<커밋해시>)
 #   보낼 파일 목록: deploy/Dockerfile.dockerignore (BuildKit 이 Dockerfile 옆의 것을 읽음)
 
@@ -19,10 +19,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target,sharing=locked \
     cargo test --locked --lib --tests \
+ && cargo test --locked -p hbbs-devices \
  && cargo build --release --locked --bin hbbs --bin hbbr \
- && mkdir /out && cp target/release/hbbs target/release/hbbr /out/
+ && cargo build --release --locked -p hbbs-devices \
+ && mkdir /out && cp target/release/hbbs target/release/hbbr target/release/hbbs-devices /out/
 
 FROM scratch
-COPY --from=build /out/hbbs /out/hbbr /usr/bin/
+COPY --from=build /out/hbbs /out/hbbr /out/hbbs-devices /usr/bin/
 WORKDIR /root
 ENV HOME=/root

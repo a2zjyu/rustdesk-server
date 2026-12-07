@@ -65,7 +65,7 @@ reqwest = { git = "https://github.com/rustdesk-org/reqwest", features = ["blocki
 hbb_common = { path = "libs/hbb_common" }
 
 [workspace]
-members = ["libs/hbb_common"]
+members = ["libs/hbb_common", "devices"]
 exclude = ["ui"]
 
 #https://github.com/johnthagen/min-sized-rust

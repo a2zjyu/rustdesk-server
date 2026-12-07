@@ -1,0 +1,72 @@
+# 장치 목록 서비스(hbbs-devices)와 그 앞에 두는 nginx.
+# 서버의 기존 compose(hbbs, hbbr)에 덧붙여 띄운다. 자세한 내용은 deploy/README.md.
+#
+#   DEVICES_IMAGE=a2z/rustdesk-server:<커밋12자리> \
+#   DEVICES_PAGE_ADDR=<서버의 사내 IP>:80 \
+#   docker compose -f docker-compose.yml -f <레포>/deploy/docker-compose.devices.yml up -d
+#
+# 두 값은 compose 폴더의 .env 에 적어 두어도 된다.
+# nginx 설정을 이 파일 안에 적기 때문에 Docker Compose 2.23.1 이상이 필요하다.
+
+services:
+  hbbs-devices:
+    container_name: hbbs-devices
+    image: ${DEVICES_IMAGE:?DEVICES_IMAGE 에 a2z/rustdesk-server:<커밋12자리> 를 지정하세요}
+    command: hbbs-devices --view 0.0.0.0:21120
+    user: "1001:1001"
+    read_only: true
+    volumes:
+      - ./data:/root
+    ports:
+      # 수집: 차량이 LTE 로 들어오므로 외부에서 닿아야 한다.
+      - 21114:21114
+    # 조회(21120)는 호스트에 게시하지 않는다. 같은 compose 네트워크의 nginx 만 접근한다.
+    expose:
+      - "21120"
+    restart: unless-stopped
+
+  devices-nginx:
+    container_name: devices-nginx
+    image: ${DEVICES_NGINX_IMAGE:-nginx:stable-alpine}
+    depends_on:
+      - hbbs-devices
+    ports:
+      # 사내망 쪽 주소에만 게시한다. 지정하지 않으면 서버 자신만 볼 수 있다.
+      - "${DEVICES_PAGE_ADDR:-127.0.0.1:8080}:80"
+    configs:
+      - source: devices_nginx
+        target: /etc/nginx/conf.d/default.conf
+    restart: unless-stopped
+
+configs:
+  devices_nginx:
+    # nginx 변수는 compose 가 바꾸지 않게 $$ 로 적는다.
+    content: |
+      server {
+          listen 80;
+          server_tokens off;
+
+          # 사내망에서 온 접속만 받는다. 사내 대역이 정해져 있으면 그 대역만 남긴다.
+          allow 127.0.0.0/8;
+          allow 10.0.0.0/8;
+          allow 172.16.0.0/12;
+          allow 192.168.0.0/16;
+          deny all;
+
+          # hbbs-devices 가 다시 떠서 주소가 바뀌어도 따라가도록 요청 때마다 이름을 찾는다.
+          resolver 127.0.0.11 valid=10s;
+          set $$devices http://hbbs-devices:21120;
+
+          location = / {
+              proxy_pass $$devices;
+          }
+          location = /api/devices {
+              proxy_pass $$devices;
+          }
+          location = /api/devices/kind {
+              proxy_pass $$devices;
+          }
+          location / {
+              return 404;
+          }
+      }
