@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>RustDesk 등록 장치</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f5f6f8; --panel: #fff; --line: #e2e5ea; --text: #1b1f27; --muted: #667085;
+  --accent: #2456d6; --on: #12804a; --on-bg: #e3f5ea; --off: #a15c00; --off-bg: #fdf0d8;
+  --none: #667085; --none-bg: #eceef2; --err: #b3261e; --err-bg: #fde8e6; --hover: #f2f5fb;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #12151b; --panel: #1a1e26; --line: #2b313c; --text: #e6e9ef; --muted: #98a2b3;
+    --accent: #8ab0ff; --on: #5fd596; --on-bg: #143524; --off: #f0b65a; --off-bg: #3a2c10;
+    --none: #98a2b3; --none-bg: #262b35; --err: #ffb4ab; --err-bg: #40201d; --hover: #20252f;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Malgun Gothic", "Apple SD Gothic Neo", sans-serif;
+}
+main { max-width: 1280px; margin: 0 auto; padding: 24px 16px 48px; }
+header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; margin-bottom: 16px; }
+h1 { font-size: 20px; margin: 0; }
+#updated { color: var(--muted); font-size: 13px; }
+.bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+.filters { display: flex; flex-wrap: wrap; gap: 6px; }
+.filters button {
+  font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line);
+  border-radius: 999px; padding: 4px 12px; cursor: pointer;
+}
+.filters button b { font-variant-numeric: tabular-nums; margin-left: 4px; }
+.filters button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+#q {
+  font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line);
+  border-radius: 8px; padding: 6px 10px; flex: 1 1 220px; max-width: 360px; margin-left: auto;
+}
+button:focus-visible, #q:focus-visible, th:focus-visible, tr:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#error { display: none; background: var(--err-bg); color: var(--err); border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; }
+.wrap { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; white-space: nowrap; }
+th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); }
+tbody tr:last-child td { border-bottom: 0; }
+th { font-size: 12px; font-weight: 600; color: var(--muted); cursor: pointer; user-select: none; }
+th[aria-sort="ascending"]::after { content: " ▲"; }
+th[aria-sort="descending"]::after { content: " ▼"; }
+tbody tr.device { cursor: pointer; }
+tbody tr.device:hover { background: var(--hover); }
+td.id { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 600; }
+td.num, td.time { font-variant-numeric: tabular-nums; }
+td.os { max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
+.badge { display: inline-block; border-radius: 999px; padding: 1px 9px; font-size: 12px; font-weight: 600; }
+.badge.online { color: var(--on); background: var(--on-bg); }
+.badge.offline { color: var(--off); background: var(--off-bg); }
+.badge.none { color: var(--none); background: var(--none-bg); }
+.conns { margin-left: 6px; font-size: 12px; color: var(--accent); }
+tr.detail td { background: var(--bg); white-space: normal; color: var(--muted); font-size: 13px; }
+tr.detail dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 16px; margin: 0; }
+tr.detail dt { font-weight: 600; }
+tr.detail dd { margin: 0; color: var(--text); overflow-wrap: anywhere; }
+.empty { padding: 32px 12px; text-align: center; color: var(--muted); }
+.muted { color: var(--muted); }
+footer { margin-top: 12px; color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>RustDesk 등록 장치</h1>
+    <span id="updated" aria-live="polite">불러오는 중…</span>
+  </header>
+  <div id="error" role="alert"></div>
+  <div class="bar">
+    <div class="filters" id="filters"></div>
+    <input id="q" type="search" placeholder="ID, 호스트명, OS, IP 검색" aria-label="장치 검색" autocomplete="off">
+  </div>
+  <div class="wrap">
+    <table>
+      <thead><tr id="head"></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+  <footer id="note"></footer>
+</main>
+<script>
+"use strict";
+const REFRESH_MS = 15000;
+const COLUMNS = [
+  { key: "state", label: "상태" },
+  { key: "id", label: "ID" },
+  { key: "hostname", label: "호스트명" },
+  { key: "os", label: "OS" },
+  { key: "version", label: "버전" },
+  { key: "ip", label: "등록 IP" },
+  { key: "heartbeat_at", label: "마지막 신호" },
+  { key: "created_at", label: "최초 등록" },
+];
+const STATES = {
+  online: { label: "온라인", rank: 0 },
+  offline: { label: "오프라인", rank: 1 },
+  none: { label: "보고 없음", rank: 2 },
+};
+const FILTERS = [["all", "전체"], ["online", "온라인"], ["offline", "오프라인"], ["none", "보고 없음"]];
+
+let data = { now: 0, online_secs: 60, devices: [] };
+let filter = "all";
+let sort = { key: "state", dir: 1 };
+const open = new Set();
+const $ = (id) => document.getElementById(id);
+
+function el(tag, props, ...children) {
+  const node = document.createElement(tag);
+  Object.assign(node, props || {});
+  for (const child of children) node.append(child);
+  return node;
+}
+
+function stateOf(d) {
+  if (d.online) return "online";
+  return d.heartbeat_at ? "offline" : "none";
+}
+
+function ago(at) {
+  if (!at) return "—";
+  const s = Math.max(0, data.now - at);
+  if (s < 5) return "방금";
+  if (s < 60) return s + "초 전";
+  if (s < 3600) return Math.floor(s / 60) + "분 전";
+  if (s < 86400) return Math.floor(s / 3600) + "시간 전";
+  return Math.floor(s / 86400) + "일 전";
+}
+
+const pad = (n) => String(n).padStart(2, "0");
+const clock = (d) => pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+
+function localTime(ms) {
+  if (!Number.isFinite(ms)) return "—";
+  const d = new Date(ms);
+  return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + clock(d);
+}
+
+function sortValue(d, key) {
+  if (key === "state") return STATES[stateOf(d)].rank;
+  if (key === "heartbeat_at") return d.heartbeat_at || 0;
+  return (d[key] || "").toString().toLowerCase();
+}
+
+function visible() {
+  const q = $("q").value.trim().toLowerCase();
+  const list = data.devices.filter((d) => {
+    if (filter !== "all" && stateOf(d) !== filter) return false;
+    if (!q) return true;
+    return [d.id, d.hostname, d.os, d.version, d.ip, d.heartbeat_ip, d.username]
+      .some((v) => v && v.toLowerCase().includes(q));
+  });
+  list.sort((a, b) => {
+    const x = sortValue(a, sort.key), y = sortValue(b, sort.key);
+    if (x < y) return -sort.dir;
+    if (x > y) return sort.dir;
+    return a.id.localeCompare(b.id);
+  });
+  return list;
+}
+
+function renderHead() {
+  const head = $("head");
+  head.replaceChildren();
+  for (const col of COLUMNS) {
+    const th = el("th", { textContent: col.label, tabIndex: 0, scope: "col" });
+    if (sort.key === col.key) th.setAttribute("aria-sort", sort.dir > 0 ? "ascending" : "descending");
+    const pick = () => {
+      sort = { key: col.key, dir: sort.key === col.key ? -sort.dir : 1 };
+      render();
+    };
+    th.addEventListener("click", pick);
+    th.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(); } });
+    head.append(th);
+  }
+}
+
+function renderFilters() {
+  const counts = { all: data.devices.length, online: 0, offline: 0, none: 0 };
+  for (const d of data.devices) counts[stateOf(d)]++;
+  const box = $("filters");
+  box.replaceChildren();
+  for (const [key, label] of FILTERS) {
+    const button = el("button", { type: "button" }, label, el("b", { textContent: counts[key] }));
+    button.setAttribute("aria-pressed", String(filter === key));
+    button.addEventListener("click", () => { filter = key; render(); });
+    box.append(button);
+  }
+}
+
+function detailRow(d) {
+  const items = [
+    ["CPU", d.cpu], ["메모리", d.memory], ["사용자", d.username],
+    ["신호를 보낸 IP", d.heartbeat_ip],
+    ["장치 정보 수신", d.sysinfo_at ? localTime(d.sysinfo_at * 1000) : null],
+    ["마지막 신호", d.heartbeat_at ? localTime(d.heartbeat_at * 1000) : null],
+  ].filter(([, v]) => v);
+  const dl = el("dl");
+  if (!items.length) dl.append(el("dd", { textContent: "이 장치는 21114 포트로 보고한 적이 없습니다." }));
+  for (const [k, v] of items) dl.append(el("dt", { textContent: k }), el("dd", { textContent: v }));
+  const td = el("td", { colSpan: COLUMNS.length }, dl);
+  return el("tr", { className: "detail" }, td);
+}
+
+function renderRows() {
+  const body = $("rows");
+  body.replaceChildren();
+  const list = visible();
+  if (!list.length) {
+    const text = data.devices.length ? "조건에 맞는 장치가 없습니다." : "등록된 장치가 없습니다.";
+    body.append(el("tr", null, el("td", { colSpan: COLUMNS.length, className: "empty", textContent: text })));
+    return;
+  }
+  for (const d of list) {
+    const state = stateOf(d);
+    const stateCell = el("td", null, el("span", { className: "badge " + state, textContent: STATES[state].label }));
+    if (d.conns > 0) stateCell.append(el("span", { className: "conns", textContent: "접속 중 " + d.conns }));
+    const created = Date.parse(d.created_at);
+    const tr = el("tr", { className: "device", tabIndex: 0 },
+      stateCell,
+      el("td", { className: "id", textContent: d.id }),
+      el("td", { textContent: d.hostname || "—" }),
+      el("td", { className: "os", textContent: d.os || "—", title: d.os || "" }),
+      el("td", { className: "num", textContent: d.version || "—" }),
+      el("td", { className: "num", textContent: d.ip || "—" }),
+      el("td", { className: "time", textContent: ago(d.heartbeat_at), title: d.heartbeat_at ? localTime(d.heartbeat_at * 1000) : "" }),
+      el("td", { className: "time", textContent: localTime(created) }),
+    );
+    tr.setAttribute("aria-expanded", String(open.has(d.id)));
+    const toggle = () => { open.has(d.id) ? open.delete(d.id) : open.add(d.id); renderRows(); };
+    tr.addEventListener("click", toggle);
+    tr.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
+    body.append(tr);
+    if (open.has(d.id)) body.append(detailRow(d));
+  }
+}
+
+function render() {
+  renderHead();
+  renderFilters();
+  renderRows();
+  $("note").textContent = "온라인: 마지막 신호가 " + data.online_secs + "초 이내인 장치. "
+    + "보고 없음: hbbs에는 등록됐지만 21114 포트로 신호를 보낸 적이 없는 장치.";
+}
+
+async function load() {
+  try {
+    const res = await fetch("api/devices", { cache: "no-store" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    data = await res.json();
+    $("error").style.display = "none";
+    $("updated").textContent = "갱신 " + clock(new Date());
+    render();
+  } catch (err) {
+    $("error").textContent = "장치 목록을 불러오지 못했습니다 (" + err.message + "). 마지막으로 받은 내용을 보여 줍니다.";
+    $("error").style.display = "block";
+  }
+}
+
+$("q").addEventListener("input", renderRows);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
+setInterval(() => { if (!document.hidden) load(); }, REFRESH_MS);
+render();
+load();
+</script>
+</body>
+</html>

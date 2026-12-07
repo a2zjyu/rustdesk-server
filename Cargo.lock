@@ -1721,6 +1721,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "hbbs-devices"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.13.0",
+ "clap 2.34.0",
+ "flexi_logger 0.22.3",
+ "hyper",
+ "ipnetwork",
+ "log",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "headers"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
