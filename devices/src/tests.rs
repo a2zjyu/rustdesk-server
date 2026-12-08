@@ -124,18 +124,19 @@ async fn listed(view: &Router) -> Vec<Value> {
         .clone()
 }
 
-async fn vehicle(view: &Router, method: &str, from: &str, id: &str) -> StatusCode {
-    send(view, method, "/api/vehicles", from, json!({"id": id}).to_string()).await.0
+// What a device sends once the vehicle install script has set `preset-note`.
+fn marked(id: &str, uuid: &[u8], hostname: &str) -> String {
+    let mut report: Value = serde_json::from_str(&sysinfo(id, uuid, hostname)).unwrap();
+    report["preset-note"] = json!("vehicle");
+    report.to_string()
 }
 
 #[tokio::test]
 async fn lists_vehicles_with_what_the_same_machine_reported() {
     let f = fixture(300).await;
-    for id in ["CAR-1", "CAR-2"] {
-        assert_eq!(vehicle(&f.view, "POST", LAN, id).await, StatusCode::NO_CONTENT);
-    }
+    send(&f.ingest, "POST", "/api/sysinfo", LTE, marked("CAR-1", UUID, "nx-01")).await;
+    send(&f.ingest, "POST", "/api/sysinfo", LTE, marked("CAR-2", b"machine-uuid-2", "nx-02")).await;
     send(&f.ingest, "POST", "/api/heartbeat", LTE, heartbeat("CAR-1", UUID)).await;
-    send(&f.ingest, "POST", "/api/sysinfo", LTE, sysinfo("CAR-1", UUID, "nx-01")).await;
     // Not in hbbs, and a registered ID claimed with another machine's UUID.
     send(&f.ingest, "POST", "/api/sysinfo", LTE, sysinfo("FAKE-9", UUID, "fake")).await;
     send(&f.ingest, "POST", "/api/sysinfo", LTE, sysinfo("CAR-1", b"other", "evil")).await;
@@ -214,70 +215,8 @@ async fn device_list_is_refused_outside_the_allowed_networks() {
 }
 
 #[tokio::test]
-async fn devices_not_registered_as_vehicles_are_neither_listed_nor_kept() {
-    let f = fixture(300).await;
-    // CAR-2 stands for someone's PC: hbbs knows it, nobody registered it here.
-    assert_eq!(vehicle(&f.view, "POST", LAN, "CAR-1").await, StatusCode::NO_CONTENT);
-    send(&f.ingest, "POST", "/api/sysinfo", LTE, sysinfo("CAR-1", UUID, "nx-01")).await;
-    send(&f.ingest, "POST", "/api/sysinfo", LTE, sysinfo("CAR-2", b"machine-uuid-2", "kim-pc")).await;
-    send(&f.ingest, "POST", "/api/heartbeat", LTE, heartbeat("CAR-2", b"machine-uuid-2")).await;
-
-    let (_, body) = send(&f.view, "GET", "/api/devices", LAN, String::new()).await;
-    assert!(!body.contains("CAR-2") && !body.contains("kim-pc"));
-    let devices = listed(&f.view).await;
-    assert_eq!(devices.len(), 1);
-    assert_eq!(devices[0]["hostname"], "nx-01");
-
-    // Registering it later shows nothing from before.
-    assert_eq!(vehicle(&f.view, "POST", LAN, "CAR-2").await, StatusCode::NO_CONTENT);
-    let devices = listed(&f.view).await;
-    assert_eq!(devices[1]["id"], "CAR-2");
-    assert_eq!(devices[1]["hostname"], Value::Null);
-    assert_eq!(devices[1]["heartbeat_at"], Value::Null);
-
-}
-
-#[tokio::test]
-async fn a_vehicle_keeps_its_reports_across_an_id_change_and_loses_them_when_removed() {
-    let mut f = fixture(300).await;
-    assert_eq!(vehicle(&f.view, "POST", LAN, "CAR-1").await, StatusCode::NO_CONTENT);
-    send(&f.ingest, "POST", "/api/sysinfo", LTE, sysinfo("CAR-1", UUID, "nx-01")).await;
-    // What hbbs does on Change ID: same guid, new ID.
-    sqlx::query("update peer set id = 'GJ-1' where id = 'CAR-1'")
-        .execute(&mut f.hbbs)
-        .await
-        .unwrap();
-    let devices = listed(&f.view).await;
-    assert_eq!(devices.len(), 1);
-    assert_eq!(devices[0]["id"], "GJ-1");
-    assert_eq!(devices[0]["hostname"], "nx-01");
-
-    // The old ID is no vehicle any more; say so instead of claiming a removal.
-    let (status, body) =
-        send(&f.view, "DELETE", "/api/vehicles", LAN, json!({"id": "CAR-1"}).to_string()).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(body.contains("unknown_id"));
-    assert_eq!(listed(&f.view).await.len(), 1);
-
-    assert_eq!(vehicle(&f.view, "DELETE", LAN, "GJ-1").await, StatusCode::NO_CONTENT);
-    assert!(listed(&f.view).await.is_empty());
-    // A report already on its way when the vehicle was removed is not kept.
-    send(&f.ingest, "POST", "/api/sysinfo", LTE, sysinfo("GJ-1", UUID, "nx-01")).await;
-    send(&f.ingest, "POST", "/api/heartbeat", LTE, heartbeat("GJ-1", UUID)).await;
-    assert_eq!(vehicle(&f.view, "POST", LAN, "GJ-1").await, StatusCode::NO_CONTENT);
-    let devices = listed(&f.view).await;
-    assert_eq!(devices[0]["hostname"], Value::Null);
-    assert_eq!(devices[0]["heartbeat_at"], Value::Null);
-}
-
-#[tokio::test]
 async fn a_device_whose_install_script_marked_it_registers_itself_as_a_vehicle() {
     let f = fixture(300).await;
-    let marked = |id: &str, uuid: &[u8], host: &str| {
-        let mut report: Value = serde_json::from_str(&sysinfo(id, uuid, host)).unwrap();
-        report["preset-note"] = json!("vehicle");
-        report.to_string()
-    };
     // Heartbeats alone say nothing about what the device is.
     send(&f.ingest, "POST", "/api/heartbeat", LTE, heartbeat("CAR-1", UUID)).await;
     assert!(listed(&f.view).await.is_empty());
@@ -296,30 +235,67 @@ async fn a_device_whose_install_script_marked_it_registers_itself_as_a_vehicle()
 }
 
 #[tokio::test]
-async fn vehicles_are_registered_by_id_from_the_allowed_networks_only() {
+async fn devices_without_the_mark_are_neither_listed_nor_kept() {
     let f = fixture(300).await;
-    let (status, body) =
-        send(&f.view, "POST", "/api/vehicles", LAN, json!({"id": "FAKE-9"}).to_string()).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(body.contains("unknown_id"));
-    assert_eq!(vehicle(&f.view, "DELETE", LAN, "FAKE-9").await, StatusCode::NOT_FOUND);
-    assert_eq!(vehicle(&f.view, "POST", LTE, "CAR-1").await, StatusCode::FORBIDDEN);
-    // What a form on another site could send.
-    let form = send_as(
-        &f.view,
-        "POST",
-        "/api/vehicles",
-        LAN,
-        "text/plain",
-        json!({"id": "CAR-1"}).to_string(),
-    );
-    assert_eq!(form.await.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    assert!(listed(&f.view).await.is_empty());
+    // CAR-2 stands for someone's PC: hbbs knows it, and it reports like any client.
+    send(&f.ingest, "POST", "/api/sysinfo", LTE, marked("CAR-1", UUID, "nx-01")).await;
+    send(&f.ingest, "POST", "/api/sysinfo", LTE, sysinfo("CAR-2", b"machine-uuid-2", "kim-pc")).await;
+    send(&f.ingest, "POST", "/api/heartbeat", LTE, heartbeat("CAR-2", b"machine-uuid-2")).await;
 
-    // Typed the way the client displays an ID, in groups.
-    assert_eq!(vehicle(&f.view, "POST", LAN, " CAR -1 ").await, StatusCode::NO_CONTENT);
-    assert_eq!(vehicle(&f.view, "POST", LAN, "CAR-1").await, StatusCode::NO_CONTENT);
+    let (_, body) = send(&f.view, "GET", "/api/devices", LAN, String::new()).await;
+    assert!(!body.contains("CAR-2") && !body.contains("kim-pc"));
     assert_eq!(listed(&f.view).await.len(), 1);
+
+    // Nothing the PC sent was kept: registered by hand, its row is empty.
+    let pc = f.store.reporter("CAR-2", b"machine-uuid-2").await.unwrap().unwrap();
+    f.store.register(&pc).await.unwrap();
+    let devices = listed(&f.view).await;
+    assert_eq!(devices[1]["id"], "CAR-2");
+    assert_eq!(devices[1]["hostname"], Value::Null);
+    assert_eq!(devices[1]["heartbeat_at"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_vehicle_keeps_its_reports_across_an_id_change() {
+    let mut f = fixture(300).await;
+    send(&f.ingest, "POST", "/api/sysinfo", LTE, marked("CAR-1", UUID, "nx-01")).await;
+    // What hbbs does on Change ID: same guid, new ID.
+    sqlx::query("update peer set id = 'GJ-1' where id = 'CAR-1'")
+        .execute(&mut f.hbbs)
+        .await
+        .unwrap();
+    let devices = listed(&f.view).await;
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0]["id"], "GJ-1");
+    assert_eq!(devices[0]["hostname"], "nx-01");
+
+    send(&f.ingest, "POST", "/api/heartbeat", LTE, heartbeat("GJ-1", UUID)).await;
+    send(&f.ingest, "POST", "/api/heartbeat", LTE, heartbeat("CAR-1", UUID)).await;
+    let devices = listed(&f.view).await;
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0]["online"], true);
+}
+
+#[tokio::test]
+async fn the_page_side_only_reads() {
+    let f = fixture(300).await;
+    send(&f.ingest, "POST", "/api/sysinfo", LTE, marked("CAR-1", UUID, "nx-01")).await;
+    // Vehicles come and go through their own reports, never through the page.
+    for method in ["POST", "DELETE"] {
+        let id = json!({"id": "CAR-1"}).to_string();
+        assert_eq!(
+            send(&f.view, method, "/api/vehicles", LAN, id).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let id = json!({"id": "CAR-2"}).to_string();
+        assert_eq!(
+            send(&f.view, method, "/api/devices", LAN, id).await.0,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+    }
+    let devices = listed(&f.view).await;
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0]["id"], "CAR-1");
 }
 
 #[tokio::test]
@@ -351,7 +327,8 @@ async fn upgrade_keeps_marked_vehicles_and_drops_reports_kept_for_every_device()
     let devices = store.list(unix_now(), 60).await.unwrap();
     assert_eq!(devices.len(), 1);
     assert_eq!(devices[0].id, "CAR-1");
-    // The PC's old report must not come back if it is registered by mistake.
-    assert!(store.add_vehicle("CAR-2").await.unwrap());
+    // The PC's old report must not come back if that PC is ever marked.
+    let pc = store.reporter("CAR-2", b"machine-uuid-2").await.unwrap().unwrap();
+    store.register(&pc).await.unwrap();
     assert_eq!(store.list(unix_now(), 60).await.unwrap()[1].hostname, None);
 }

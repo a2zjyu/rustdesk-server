@@ -1,14 +1,13 @@
 use crate::{ingest::canonical, store::Store, unix_now};
 use axum::{
-    extract::{ConnectInfo, ContentLengthLimit, Extension},
+    extract::{ConnectInfo, Extension},
     http::{header, Request, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::{get, post},
+    routing::get,
     Json, Router,
 };
 use ipnetwork::IpNetwork;
-use serde::Deserialize;
 use std::{net::SocketAddr, sync::Arc};
 
 pub const DEFAULT_ALLOW: &str = "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7";
@@ -35,7 +34,6 @@ impl View {
         Router::new()
             .route("/", get(page))
             .route("/api/devices", get(devices))
-            .route("/api/vehicles", post(add_vehicle).delete(remove_vehicle))
             .layer(middleware::from_fn(guard))
             .layer(Extension(self.clone()))
     }
@@ -75,54 +73,6 @@ async fn page() -> Response {
         Html(PAGE),
     )
         .into_response()
-}
-
-#[derive(Deserialize)]
-struct VehicleId {
-    id: String,
-}
-
-impl VehicleId {
-    // The RustDesk client shows numeric IDs in groups ("123 456 789").
-    fn typed(&self) -> String {
-        self.id.split_whitespace().collect()
-    }
-}
-
-type VehicleBody = ContentLengthLimit<Json<VehicleId>, 1024>;
-
-// The body tells this "no such vehicle" apart from the 404 of a proxy in
-// front that does not route the path.
-fn changed(what: &str, result: Result<bool, sqlx::Error>) -> Response {
-    match result {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "unknown_id" })),
-        )
-            .into_response(),
-        Err(err) => {
-            log::error!("{what} failed: {err}");
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
-        }
-    }
-}
-
-// `Json` refuses any content type but application/json. A page on another
-// site cannot send that here without a CORS preflight, which is never
-// answered, so a form or script elsewhere cannot change the vehicles.
-async fn add_vehicle(
-    Extension(state): Extension<Arc<View>>,
-    ContentLengthLimit(Json(body)): VehicleBody,
-) -> Response {
-    changed("vehicle add", state.store.add_vehicle(&body.typed()).await)
-}
-
-async fn remove_vehicle(
-    Extension(state): Extension<Arc<View>>,
-    ContentLengthLimit(Json(body)): VehicleBody,
-) -> Response {
-    changed("vehicle remove", state.store.remove_vehicle(&body.typed()).await)
 }
 
 async fn devices(Extension(state): Extension<Arc<View>>) -> Response {

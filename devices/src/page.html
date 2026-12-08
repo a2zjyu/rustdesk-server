@@ -36,18 +36,15 @@ h1 { font-size: 20px; margin: 0; }
 }
 .filters button b { font-variant-numeric: tabular-nums; margin-left: 4px; }
 .filters button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
-#q, #add-id {
+#q {
   font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line);
   border-radius: 8px; padding: 6px 10px;
 }
 #q { flex: 1 1 220px; max-width: 360px; margin-left: auto; }
-#add-id { width: 200px; }
-#add button, tr.detail button, .pager button {
+.pager button {
   font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line);
   border-radius: 8px; padding: 6px 12px; cursor: pointer;
 }
-tr.detail button { margin-top: 10px; font-size: 13px; padding: 4px 10px; }
-#add-msg { color: var(--muted); font-size: 13px; }
 button:focus-visible, input:focus-visible, th:focus-visible, tr:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 #error { display: none; background: var(--err-bg); color: var(--err); border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; }
 .wrap { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow-x: auto; }
@@ -87,11 +84,6 @@ footer { margin-top: 12px; color: var(--muted); font-size: 12px; }
     <span id="updated" aria-live="polite">불러오는 중…</span>
   </header>
   <div id="error" role="alert"></div>
-  <form class="bar" id="add">
-    <input id="add-id" placeholder="차량의 RustDesk ID" aria-label="등록할 차량의 RustDesk ID" autocomplete="off" required>
-    <button type="submit">차량 등록</button>
-    <span id="add-msg" aria-live="polite"></span>
-  </form>
   <div class="bar">
     <div class="filters" id="filters"></div>
     <input id="q" type="search" placeholder="ID, 호스트명, OS, IP 검색" aria-label="차량 검색" autocomplete="off">
@@ -224,50 +216,6 @@ function showError(text) {
   $("error").style.display = "block";
 }
 
-async function changeVehicle(method, id) {
-  const res = await fetch("api/vehicles", {
-    method,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id }),
-  });
-  if (res.ok) return true;
-  // Only the service's own "no such vehicle"; a proxy's 404 is a failure.
-  const body = res.status === 404 ? await res.json().catch(() => null) : null;
-  if (body && body.error === "unknown_id") return false;
-  throw new Error("HTTP " + res.status);
-}
-
-async function addVehicle(e) {
-  e.preventDefault();
-  const id = $("add-id").value.replace(/\s+/g, "");
-  if (!id) return;
-  try {
-    if (await changeVehicle("POST", id)) {
-      $("add-id").value = "";
-      $("add-msg").textContent = id + " 등록됨. 켜져 있으면 1분 안에 상태가, 2분 안에 장치 정보가 들어옵니다.";
-      await load();
-    } else {
-      $("add-msg").textContent = "RustDesk 서버에 없는 ID입니다: " + id;
-    }
-  } catch (err) {
-    $("add-msg").textContent = "";
-    showError(id + "을(를) 등록하지 못했습니다 (" + err.message + ").");
-  }
-}
-
-async function removeVehicle(d) {
-  try {
-    const removed = await changeVehicle("DELETE", d.id);
-    open.delete(d.id);
-    $("add-msg").textContent = removed
-      ? d.id + " 등록 해제됨. 차량 표시가 있는 장치는 다음 보고 때 다시 등록됩니다."
-      : d.id + "은(는) 이제 목록에 없는 ID입니다(ID가 바뀌었을 수 있음). 목록을 새로 고쳤습니다.";
-    await load();
-  } catch (err) {
-    showError(d.id + "의 등록을 해제하지 못했습니다 (" + err.message + ").");
-  }
-}
-
 function detailRow(d) {
   const items = [
     ["CPU", d.cpu], ["메모리", d.memory], ["사용자", d.username],
@@ -276,11 +224,9 @@ function detailRow(d) {
     ["마지막 신호", d.heartbeat_at ? localTime(d.heartbeat_at * 1000) : null],
   ].filter(([, v]) => v);
   const dl = el("dl");
-  if (!items.length) dl.append(el("dd", { textContent: "이 장치는 차량으로 등록된 뒤 21114 포트로 보고한 적이 없습니다." }));
+  if (!items.length) dl.append(el("dd", { textContent: "이 장치는 21114 포트로 보고한 적이 없습니다." }));
   for (const [k, v] of items) dl.append(el("dt", { textContent: k }), el("dd", { textContent: v }));
-  const remove = el("button", { type: "button", textContent: "차량 등록 해제" });
-  remove.addEventListener("click", () => removeVehicle(d));
-  const td = el("td", { colSpan: COLUMNS.length }, dl, remove);
+  const td = el("td", { colSpan: COLUMNS.length }, dl);
   return el("tr", { className: "detail" }, td);
 }
 
@@ -311,8 +257,7 @@ function renderRows() {
   if (!list.length) {
     const text = data.devices.length
       ? "조건에 맞는 차량이 없습니다."
-      : "등록된 차량이 없습니다. 설치 스크립트가 차량 표시를 넣은 차량은 자동으로 나타납니다. "
-        + "그 전에 설치한 차량은 위에서 RustDesk ID를 입력해 등록하세요.";
+      : "차량이 없습니다. 차량 설치 스크립트(v1.3 이상)로 설치한 차량은 서버에 연결되면 2분 안에 자동으로 나타납니다.";
     body.append(el("tr", null, el("td", { colSpan: COLUMNS.length, className: "empty", textContent: text })));
     renderPager(0);
     return;
@@ -349,9 +294,9 @@ function render() {
   renderFilters();
   renderRows();
   if (fetchedAt) $("updated").textContent = "갱신 " + fetchedAt;
-  $("note").textContent = "차량으로 등록한 장치만 표시하며, 그 외 장치가 보낸 정보는 저장하지 않습니다. "
+  $("note").textContent = "차량으로 등록된 장치만 나오며, 그 외 장치가 보낸 정보는 저장하지 않습니다. "
     + "온라인: 마지막 신호가 " + data.online_secs + "초 이내. "
-    + "보고 없음: 등록된 뒤 21114 포트로 신호를 보낸 적이 없음.";
+    + "보고 없음: 21114 포트로 신호를 보낸 적이 없음.";
 }
 
 async function load() {
@@ -368,7 +313,6 @@ async function load() {
 }
 
 $("q").addEventListener("input", () => { page = 0; renderRows(); });
-$("add").addEventListener("submit", addVehicle);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
 setInterval(() => { if (!document.hidden) load(); }, REFRESH_MS);
 render();
