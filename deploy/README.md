@@ -36,17 +36,16 @@ deploy/build.sh        # → a2z/rustdesk-server:<커밋12자리>
 | 리스너 | 기본 주소 | 하는 일 | 열어 줄 범위 |
 |---|---|---|---|
 | 수집 `--ingest` | `0.0.0.0:21114` | 클라이언트가 보내는 `POST /api/heartbeat`, `POST /api/sysinfo`만 받는다 | 차량이 LTE로 들어오므로 외부 |
-| 조회 `--view` | `127.0.0.1:21120` | 차량 목록 페이지(`/`), `GET /api/devices`, 차량 등록·해제 `POST`·`DELETE /api/vehicles` | 사내망만 (nginx를 거침) |
+| 조회 `--view` | `127.0.0.1:21120` | 차량 목록 페이지(`/`), `GET /api/devices`, 목록에서 빼기 `DELETE /api/vehicles` | 사내망만 (nginx를 거침) |
 
 - 클라이언트는 API 서버 설정이 비어 있으면 `http://<ID 서버>:21114`로 15초마다 heartbeat를 보낸다. 클라이언트 설정은 바꾸지 않는다.
-- 차량으로 등록된 장치만 다룬다. 등록되는 길은 둘이다.
-  - 자동: 차량 설치 스크립트(v1.3 이상)가 클라이언트 옵션 `preset-note`를 `vehicle`로 넣는다. 클라이언트는 이 값을 sysinfo에 실어 보내고, 서비스는 그 값이 있는 장치를 차량으로 등록한다. 그 전에 설치한 차량은 차량에서 `sudo rustdesk --option preset-note vehicle`을 한 번 실행하면 2분 안에 등록된다.
-  - 수동: 페이지에서 차량의 RustDesk ID를 입력한다. 표시를 넣지 못한 차량에 쓴다.
-- 어느 쪽이든 hbbs의 `peer` 테이블(`db_v2.sqlite3`, 읽기 전용으로 엶)에 있는 장치만 등록된다. 등록은 `db_devices.sqlite3`에 `peer`의 guid 기준으로 저장하므로 장치 ID를 바꿔도 남는다.
-- 등록하지 않은 장치(개인 PC 등)는 ID를 포함해 아무것도 페이지와 `GET /api/devices`에 나오지 않고, 그 장치가 보낸 heartbeat·sysinfo도 저장하지 않는다. 등록된 차량이라도 ID와 UUID가 `peer`와 모두 같은 장치가 보낸 것만 저장한다.
-- 받은 내용은 `db_devices.sqlite3`에 쌓인다. hbbs를 재시작해도 남는다. 차량 등록을 해제하면 그 장치가 보낸 내용도 지운다. 차량 표시가 있는 장치는 해제해도 다음 sysinfo(2분 안) 때 다시 등록되므로, 완전히 빼려면 그 장치에서 `sudo rustdesk --option preset-note ""`로 표시를 지운다.
-- 로그인이 없어서 페이지를 볼 수 있는 사람은 누구나 차량을 등록·해제할 수 있다. 개인 PC의 ID를 아는 사람이 그 ID를 차량으로 등록하면 그 PC의 정보가 보이게 된다.
-- 이전 버전에서 올릴 때는 이미지와 함께 `deploy/docker-compose.devices.yml`도 새 것으로 바꾼다. nginx가 넘기는 경로가 `/api/devices/kind`에서 `/api/vehicles`로 바뀌어서, 예전 파일로는 차량 등록·해제가 404로 막힌다.
+- 차량만 다룬다. 차량 설치 스크립트(v1.3 이상)가 클라이언트 옵션 `preset-note`를 `vehicle`로 넣고, 클라이언트는 이 값을 sysinfo에 실어 보낸다. 서비스는 그 값이 있는 장치를 차량으로 등록한다. 페이지에서 따로 등록하는 절차는 없다.
+- 그 전에 설치한 차량은 스크립트를 다시 실행하거나 차량에서 `sudo rustdesk --option preset-note vehicle`을 한 번 실행하면 2분 안에 나타난다.
+- hbbs의 `peer` 테이블(`db_v2.sqlite3`, 읽기 전용으로 엶)에 있는 장치만 등록된다. 등록은 `db_devices.sqlite3`에 `peer`의 guid 기준으로 저장하므로 장치 ID를 바꿔도 남는다.
+- 표시가 없는 장치(개인 PC 등)는 ID를 포함해 아무것도 페이지와 `GET /api/devices`에 나오지 않고, 그 장치가 보낸 heartbeat·sysinfo도 저장하지 않는다. 차량이라도 ID와 UUID가 `peer`와 모두 같은 장치가 보낸 것만 저장한다.
+- 받은 내용은 `db_devices.sqlite3`에 쌓인다. hbbs를 재시작해도 남는다. 잘못 들어온 장치는 행을 펼쳐 "목록에서 빼기"로 뺄 수 있고, 그 장치가 보낸 내용도 함께 지운다. 차량 표시가 있는 장치는 빼도 다음 sysinfo(2분 안) 때 다시 나타나므로, 완전히 빼려면 그 장치에서 `sudo rustdesk --option preset-note ""`로 표시를 지운다.
+- 로그인이 없어서 페이지를 볼 수 있는 사람은 누구나 차량을 목록에서 뺄 수 있다. 페이지에서 장치를 차량으로 넣을 수는 없다.
+- 이전 버전에서 올릴 때는 이미지와 함께 `deploy/docker-compose.devices.yml`도 새 것으로 바꾼다. nginx가 넘기는 경로가 `/api/devices/kind`에서 `/api/vehicles`로 바뀌어서, 예전 파일로는 목록에서 빼기가 404로 막힌다.
 - 구분(차량/사용자 PC)을 표시하던 이전 버전에서 올리면, 차량으로 표시해 둔 장치는 등록된 차량으로 넘어오고 그동안 쌓인 보고는 PC 것이 섞여 있어 모두 지운다. 차량은 heartbeat를 15초, sysinfo를 2분 안에 다시 보낸다.
 - 클라이언트에는 빈 응답(`{}`, `OK`)만 돌려준다. heartbeat 응답에 `strategy`, `disconnect` 같은 키를 넣으면 클라이언트가 그대로 따르므로 넣지 않는다.
 
@@ -71,6 +70,6 @@ docker compose -f docker-compose.yml -f <레포>/deploy/docker-compose.devices.y
 ### 배포 후 확인
 
 - 사내 PC에서 `http://<서버의 사내 IP>/`가 열리고, 외부(LTE 테더링 등)에서는 닿지 않는지 확인한다.
-- 차량 표시가 있는 차량이 2분 안에 목록에 나타나는지 확인한다. 표시가 없는 차량은 페이지에서 RustDesk ID로 등록한다. 켜져 있는 차량이 1분 안에 "온라인"이 되는지, 끄고 1분 뒤 "오프라인"이 되는지 확인한다(`--online-secs`, 기본 60초).
+- 차량 표시가 있는 차량이 2분 안에 목록에 나타나는지 확인한다. 켜져 있는 차량이 1분 안에 "온라인"이 되는지, 끄고 1분 뒤 "오프라인"이 되는지 확인한다(`--online-secs`, 기본 60초).
 - 행을 눌러 "신호를 보낸 IP"가 장치의 실제 주소인지 확인한다. 모든 장치가 Docker 게이트웨이 주소(`172.x.0.1`) 하나로 보이면 컨테이너가 접속 주소를 못 받는 것이다. 이때는 주소별 요청 제한과 nginx의 `allow`/`deny`가 제 역할을 못 하므로 두 서비스를 `network_mode: host`로 바꾼다.
 - 켜져 있는데도 "보고 없음"으로 남는 차량은 공유기·방화벽에서 TCP 21114가 서버로 넘어오는지, 그 차량에서 21114로 나가는 길이 막혔는지 본다.

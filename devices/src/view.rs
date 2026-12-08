@@ -4,7 +4,7 @@ use axum::{
     http::{header, Request, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get},
     Json, Router,
 };
 use ipnetwork::IpNetwork;
@@ -35,7 +35,7 @@ impl View {
         Router::new()
             .route("/", get(page))
             .route("/api/devices", get(devices))
-            .route("/api/vehicles", post(add_vehicle).delete(remove_vehicle))
+            .route("/api/vehicles", delete(remove_vehicle))
             .layer(middleware::from_fn(guard))
             .layer(Extension(self.clone()))
     }
@@ -82,15 +82,6 @@ struct VehicleId {
     id: String,
 }
 
-impl VehicleId {
-    // The RustDesk client shows numeric IDs in groups ("123 456 789").
-    fn typed(&self) -> String {
-        self.id.split_whitespace().collect()
-    }
-}
-
-type VehicleBody = ContentLengthLimit<Json<VehicleId>, 1024>;
-
 // The body tells this "no such vehicle" apart from the 404 of a proxy in
 // front that does not route the path.
 fn changed(what: &str, result: Result<bool, sqlx::Error>) -> Response {
@@ -108,21 +99,14 @@ fn changed(what: &str, result: Result<bool, sqlx::Error>) -> Response {
     }
 }
 
-// `Json` refuses any content type but application/json. A page on another
-// site cannot send that here without a CORS preflight, which is never
-// answered, so a form or script elsewhere cannot change the vehicles.
-async fn add_vehicle(
-    Extension(state): Extension<Arc<View>>,
-    ContentLengthLimit(Json(body)): VehicleBody,
-) -> Response {
-    changed("vehicle add", state.store.add_vehicle(&body.typed()).await)
-}
-
+// Vehicles register themselves through their sysinfo; this only takes one off
+// the list. `Json` refuses any content type but application/json, and DELETE
+// from a page on another site needs a CORS preflight, which is never answered.
 async fn remove_vehicle(
     Extension(state): Extension<Arc<View>>,
-    ContentLengthLimit(Json(body)): VehicleBody,
+    ContentLengthLimit(Json(body)): ContentLengthLimit<Json<VehicleId>, 1024>,
 ) -> Response {
-    changed("vehicle remove", state.store.remove_vehicle(&body.typed()).await)
+    changed("vehicle remove", state.store.remove_vehicle(&body.id).await)
 }
 
 async fn devices(Extension(state): Extension<Arc<View>>) -> Response {

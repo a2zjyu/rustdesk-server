@@ -134,16 +134,6 @@ impl Store {
         row.map(|row| row.try_get(0)).transpose()
     }
 
-    /// Registers the device with this ID as a vehicle. Returns false if hbbs
-    /// has no such ID.
-    pub async fn add_vehicle(&self, id: &str) -> Result<bool, sqlx::Error> {
-        let Some(guid) = self.peer_guid(id).await? else {
-            return Ok(false);
-        };
-        self.register(&guid).await?;
-        Ok(true)
-    }
-
     /// Takes a device off the vehicles, along with what it reported. Returns
     /// false if it was not one.
     pub async fn remove_vehicle(&self, id: &str) -> Result<bool, sqlx::Error> {
