@@ -131,10 +131,6 @@ fn marked(id: &str, uuid: &[u8], hostname: &str) -> String {
     report.to_string()
 }
 
-async fn remove(view: &Router, from: &str, id: &str) -> StatusCode {
-    send(view, "DELETE", "/api/vehicles", from, json!({"id": id}).to_string()).await.0
-}
-
 #[tokio::test]
 async fn lists_vehicles_with_what_the_same_machine_reported() {
     let f = fixture(300).await;
@@ -250,16 +246,17 @@ async fn devices_without_the_mark_are_neither_listed_nor_kept() {
     assert!(!body.contains("CAR-2") && !body.contains("kim-pc"));
     assert_eq!(listed(&f.view).await.len(), 1);
 
-    // Nothing from before the mark shows up once the device has it.
-    send(&f.ingest, "POST", "/api/sysinfo", LTE, marked("CAR-2", b"machine-uuid-2", "nx-02")).await;
+    // Nothing the PC sent was kept: registered by hand, its row is empty.
+    let pc = f.store.reporter("CAR-2", b"machine-uuid-2").await.unwrap().unwrap();
+    f.store.register(&pc).await.unwrap();
     let devices = listed(&f.view).await;
     assert_eq!(devices[1]["id"], "CAR-2");
-    assert_eq!(devices[1]["hostname"], "nx-02");
+    assert_eq!(devices[1]["hostname"], Value::Null);
     assert_eq!(devices[1]["heartbeat_at"], Value::Null);
 }
 
 #[tokio::test]
-async fn a_vehicle_keeps_its_reports_across_an_id_change_and_loses_them_when_removed() {
+async fn a_vehicle_keeps_its_reports_across_an_id_change() {
     let mut f = fixture(300).await;
     send(&f.ingest, "POST", "/api/sysinfo", LTE, marked("CAR-1", UUID, "nx-01")).await;
     // What hbbs does on Change ID: same guid, new ID.
@@ -272,49 +269,33 @@ async fn a_vehicle_keeps_its_reports_across_an_id_change_and_loses_them_when_rem
     assert_eq!(devices[0]["id"], "GJ-1");
     assert_eq!(devices[0]["hostname"], "nx-01");
 
-    // The old ID is no vehicle any more; say so instead of claiming a removal.
-    let (status, body) =
-        send(&f.view, "DELETE", "/api/vehicles", LAN, json!({"id": "CAR-1"}).to_string()).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(body.contains("unknown_id"));
-    assert_eq!(listed(&f.view).await.len(), 1);
-
-    assert_eq!(remove(&f.view, LAN, "GJ-1").await, StatusCode::NO_CONTENT);
-    // A report already on its way when the vehicle was removed is not kept.
     send(&f.ingest, "POST", "/api/heartbeat", LTE, heartbeat("GJ-1", UUID)).await;
-    assert!(listed(&f.view).await.is_empty());
-    // A device that still carries the mark is back at its next sysinfo.
-    send(&f.ingest, "POST", "/api/sysinfo", LTE, marked("GJ-1", UUID, "nx-09")).await;
+    send(&f.ingest, "POST", "/api/heartbeat", LTE, heartbeat("CAR-1", UUID)).await;
     let devices = listed(&f.view).await;
-    assert_eq!(devices[0]["hostname"], "nx-09");
-    assert_eq!(devices[0]["heartbeat_at"], Value::Null);
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0]["online"], true);
 }
 
 #[tokio::test]
-async fn the_page_can_only_remove_vehicles_and_only_from_the_allowed_networks() {
+async fn the_page_side_only_reads() {
     let f = fixture(300).await;
     send(&f.ingest, "POST", "/api/sysinfo", LTE, marked("CAR-1", UUID, "nx-01")).await;
-    // Nothing on the page side registers a vehicle.
-    let add = send(&f.view, "POST", "/api/vehicles", LAN, json!({"id": "CAR-2"}).to_string());
-    assert_eq!(add.await.0, StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(listed(&f.view).await.len(), 1);
-
-    assert_eq!(remove(&f.view, LAN, "FAKE-9").await, StatusCode::NOT_FOUND);
-    assert_eq!(remove(&f.view, LTE, "CAR-1").await, StatusCode::FORBIDDEN);
-    // What a form on another site could send.
-    let form = send_as(
-        &f.view,
-        "DELETE",
-        "/api/vehicles",
-        LAN,
-        "text/plain",
-        json!({"id": "CAR-1"}).to_string(),
-    );
-    assert_eq!(form.await.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    assert_eq!(listed(&f.view).await.len(), 1);
-
-    assert_eq!(remove(&f.view, LAN, "CAR-1").await, StatusCode::NO_CONTENT);
-    assert!(listed(&f.view).await.is_empty());
+    // Vehicles come and go through their own reports, never through the page.
+    for method in ["POST", "DELETE"] {
+        let id = json!({"id": "CAR-1"}).to_string();
+        assert_eq!(
+            send(&f.view, method, "/api/vehicles", LAN, id).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let id = json!({"id": "CAR-2"}).to_string();
+        assert_eq!(
+            send(&f.view, method, "/api/devices", LAN, id).await.0,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+    }
+    let devices = listed(&f.view).await;
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0]["id"], "CAR-1");
 }
 
 #[tokio::test]

@@ -41,12 +41,10 @@ h1 { font-size: 20px; margin: 0; }
   border-radius: 8px; padding: 6px 10px;
 }
 #q { flex: 1 1 220px; max-width: 360px; margin-left: auto; }
-tr.detail button, .pager button {
+.pager button {
   font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line);
   border-radius: 8px; padding: 6px 12px; cursor: pointer;
 }
-tr.detail button { margin-top: 10px; font-size: 13px; padding: 4px 10px; }
-#msg { color: var(--muted); font-size: 13px; }
 button:focus-visible, input:focus-visible, th:focus-visible, tr:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 #error { display: none; background: var(--err-bg); color: var(--err); border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; }
 .wrap { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow-x: auto; }
@@ -84,7 +82,6 @@ footer { margin-top: 12px; color: var(--muted); font-size: 12px; }
   <header>
     <h1>RustDesk 차량</h1>
     <span id="updated" aria-live="polite">불러오는 중…</span>
-    <span id="msg" aria-live="polite"></span>
   </header>
   <div id="error" role="alert"></div>
   <div class="bar">
@@ -219,27 +216,6 @@ function showError(text) {
   $("error").style.display = "block";
 }
 
-async function removeVehicle(d) {
-  try {
-    const res = await fetch("api/vehicles", {
-      method: "DELETE",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id: d.id }),
-    });
-    // Only the service's own "no such vehicle"; a proxy's 404 is a failure.
-    const body = res.status === 404 ? await res.json().catch(() => null) : null;
-    const gone = body && body.error === "unknown_id";
-    if (!res.ok && !gone) throw new Error("HTTP " + res.status);
-    open.delete(d.id);
-    $("msg").textContent = gone
-      ? d.id + "은(는) 이제 목록에 없는 ID입니다(ID가 바뀌었을 수 있음). 목록을 새로 고쳤습니다."
-      : d.id + " 목록에서 뺌. 차량 표시가 있는 장치는 다음 보고 때 다시 나타납니다.";
-    await load();
-  } catch (err) {
-    showError(d.id + "을(를) 목록에서 빼지 못했습니다 (" + err.message + ").");
-  }
-}
-
 function detailRow(d) {
   const items = [
     ["CPU", d.cpu], ["메모리", d.memory], ["사용자", d.username],
@@ -250,9 +226,7 @@ function detailRow(d) {
   const dl = el("dl");
   if (!items.length) dl.append(el("dd", { textContent: "이 장치는 21114 포트로 보고한 적이 없습니다." }));
   for (const [k, v] of items) dl.append(el("dt", { textContent: k }), el("dd", { textContent: v }));
-  const remove = el("button", { type: "button", textContent: "목록에서 빼기" });
-  remove.addEventListener("click", () => removeVehicle(d));
-  const td = el("td", { colSpan: COLUMNS.length }, dl, remove);
+  const td = el("td", { colSpan: COLUMNS.length }, dl);
   return el("tr", { className: "detail" }, td);
 }
 
@@ -283,7 +257,7 @@ function renderRows() {
   if (!list.length) {
     const text = data.devices.length
       ? "조건에 맞는 차량이 없습니다."
-      : "차량이 없습니다. 차량 설치 스크립트로 설치한 차량은 서버에 연결되면 2분 안에 자동으로 나타납니다.";
+      : "차량이 없습니다. 차량 설치 스크립트(v1.3 이상)로 설치한 차량은 서버에 연결되면 2분 안에 자동으로 나타납니다.";
     body.append(el("tr", null, el("td", { colSpan: COLUMNS.length, className: "empty", textContent: text })));
     renderPager(0);
     return;
@@ -320,7 +294,7 @@ function render() {
   renderFilters();
   renderRows();
   if (fetchedAt) $("updated").textContent = "갱신 " + fetchedAt;
-  $("note").textContent = "설치 스크립트가 차량으로 표시한 장치만 나오며, 그 외 장치가 보낸 정보는 저장하지 않습니다. "
+  $("note").textContent = "차량으로 등록된 장치만 나오며, 그 외 장치가 보낸 정보는 저장하지 않습니다. "
     + "온라인: 마지막 신호가 " + data.online_secs + "초 이내. "
     + "보고 없음: 21114 포트로 신호를 보낸 적이 없음.";
 }
