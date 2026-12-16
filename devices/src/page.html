@@ -57,13 +57,17 @@ th[aria-sort="descending"]::after { content: " ▼"; }
 tbody tr.device { cursor: pointer; }
 tbody tr.device:hover { background: var(--hover); }
 td.id { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 600; }
-td.id button { font: inherit; color: inherit; background: none; border: 0; border-radius: 4px; padding: 0; cursor: copy; }
+td.id button {
+  font: inherit; color: inherit; background: none; border: 0; border-radius: 4px; padding: 0; cursor: copy;
+  -webkit-user-select: text; user-select: text;
+}
 td.id button:hover { text-decoration: underline; }
 #toast {
   position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 1;
   background: var(--text); color: var(--panel); border-radius: 8px; padding: 8px 14px; font-size: 13px;
+  opacity: 0; pointer-events: none;
 }
-#toast[hidden] { display: none; }
+#toast.show { opacity: 1; }
 td.num, td.time { font-variant-numeric: tabular-nums; }
 td.os { max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
 .badge { display: inline-block; border-radius: 999px; padding: 1px 9px; font-size: 12px; font-weight: 600; }
@@ -104,7 +108,7 @@ footer { margin-top: 12px; color: var(--muted); font-size: 12px; }
   <nav class="pager" id="pager" aria-label="페이지" hidden></nav>
   <footer id="note"></footer>
 </main>
-<div id="toast" role="status" hidden></div>
+<div id="toast" role="status"></div>
 <script>
 "use strict";
 const REFRESH_MS = 15000;
@@ -174,32 +178,48 @@ function compare(a, b, key) {
   return natural.compare(a[key] || "", b[key] || "");
 }
 
+// The notice stays in the page, empty and transparent, because a screen
+// reader only announces text put into a region that is already rendered.
 let toastTimer = 0;
-function toast(text) {
-  $("toast").textContent = text;
-  $("toast").hidden = false;
+function toast(text, ms = 2000) {
+  const node = $("toast");
+  node.textContent = text;
+  node.classList.add("show");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { $("toast").hidden = true; }, 2000);
+  toastTimer = setTimeout(() => {
+    node.classList.remove("show");
+    node.textContent = "";
+  }, ms);
 }
 
-async function copyText(text) {
-  // The async clipboard API exists only on HTTPS or localhost, and this page
-  // is normally opened over plain HTTP on the internal network.
-  if (window.isSecureContext && navigator.clipboard) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch (err) { /* fall through to the selection-based copy */ }
-  }
+// Has to run inside the click itself: browsers refuse a scripted copy once
+// the handler has awaited anything.
+function copySelection(text) {
   const area = el("textarea", { value: text, readOnly: true });
   area.style.position = "fixed";
   area.style.opacity = "0";
   document.body.append(area);
+  // iOS selects nothing unless the field has focus and an explicit range.
+  area.focus({ preventScroll: true });
   area.select();
+  area.setSelectionRange(0, text.length);
   let copied = false;
   try { copied = document.execCommand("copy"); } catch (err) { copied = false; }
   area.remove();
   return copied;
+}
+
+async function copyText(text) {
+  if (copySelection(text)) return true;
+  // The async clipboard API exists only on HTTPS or localhost, and this page
+  // is normally opened over plain HTTP on the internal network.
+  if (!window.isSecureContext || !navigator.clipboard) return false;
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (err) {
+    return false;
+  }
 }
 
 // Sits inside a row that opens on click and on Enter/Space, so neither may
@@ -209,8 +229,15 @@ function idButton(id) {
   button.addEventListener("click", async (e) => {
     e.stopPropagation();
     const copied = await copyText(id);
-    if (document.contains(button)) button.focus();
-    toast(copied ? id + " 복사됨" : id + "을(를) 복사하지 못했습니다.");
+    if (!document.contains(button)) return;
+    button.focus();
+    if (copied) {
+      toast(id + " 복사됨");
+      return;
+    }
+    // Left selected so that the browser's own copy still works.
+    getSelection().selectAllChildren(button);
+    toast(id + "을(를) 복사하지 못했습니다. 선택된 ID를 직접 복사하세요.", 5000);
   });
   button.addEventListener("keydown", (e) => e.stopPropagation());
   return button;
@@ -300,6 +327,11 @@ function renderPager(total) {
 
 function renderRows() {
   const body = $("rows");
+  // Every row is rebuilt, on the refresh timer too, so the keyboard focus is
+  // put back on the same vehicle afterwards.
+  const active = document.activeElement;
+  const row = body.contains(active) ? active.closest("tr.device") : null;
+  const focused = row && { id: row.dataset.id, onId: active !== row };
   body.replaceChildren();
   const list = visible();
   if (!list.length) {
@@ -328,12 +360,16 @@ function renderRows() {
       el("td", { className: "time", textContent: ago(d.heartbeat_at), title: d.heartbeat_at ? localTime(d.heartbeat_at * 1000) : "" }),
       el("td", { className: "time", textContent: localTime(created) }),
     );
+    tr.dataset.id = d.id;
     tr.setAttribute("aria-expanded", String(open.has(d.id)));
     const toggle = () => { open.has(d.id) ? open.delete(d.id) : open.add(d.id); renderRows(); };
     tr.addEventListener("click", toggle);
     tr.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
     body.append(tr);
     if (open.has(d.id)) body.append(detailRow(d));
+    if (focused && focused.id === d.id) {
+      (focused.onId ? tr.querySelector("td.id button") : tr).focus({ preventScroll: true });
+    }
   }
 }
 
