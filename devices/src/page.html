@@ -199,10 +199,7 @@ function copySelection(text) {
   area.style.position = "fixed";
   area.style.opacity = "0";
   document.body.append(area);
-  // iOS selects nothing unless the field has focus and an explicit range.
-  area.focus({ preventScroll: true });
   area.select();
-  area.setSelectionRange(0, text.length);
   let copied = false;
   try { copied = document.execCommand("copy"); } catch (err) { copied = false; }
   area.remove();
