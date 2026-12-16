@@ -57,6 +57,13 @@ th[aria-sort="descending"]::after { content: " ▼"; }
 tbody tr.device { cursor: pointer; }
 tbody tr.device:hover { background: var(--hover); }
 td.id { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 600; }
+td.id button { font: inherit; color: inherit; background: none; border: 0; border-radius: 4px; padding: 0; cursor: copy; }
+td.id button:hover { text-decoration: underline; }
+#toast {
+  position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 1;
+  background: var(--text); color: var(--panel); border-radius: 8px; padding: 8px 14px; font-size: 13px;
+}
+#toast[hidden] { display: none; }
 td.num, td.time { font-variant-numeric: tabular-nums; }
 td.os { max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
 .badge { display: inline-block; border-radius: 999px; padding: 1px 9px; font-size: 12px; font-weight: 600; }
@@ -97,6 +104,7 @@ footer { margin-top: 12px; color: var(--muted); font-size: 12px; }
   <nav class="pager" id="pager" aria-label="페이지" hidden></nav>
   <footer id="note"></footer>
 </main>
+<div id="toast" role="status" hidden></div>
 <script>
 "use strict";
 const REFRESH_MS = 15000;
@@ -157,10 +165,55 @@ function localTime(ms) {
   return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + clock(d);
 }
 
-function sortValue(d, key) {
-  if (key === "state") return STATES[stateOf(d)].rank;
-  if (key === "heartbeat_at") return d.heartbeat_at || 0;
-  return (d[key] || "").toString().toLowerCase();
+// Numbers inside text compare as numbers, so X-2 comes before X-11.
+const natural = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
+
+function compare(a, b, key) {
+  if (key === "state") return STATES[stateOf(a)].rank - STATES[stateOf(b)].rank;
+  if (key === "heartbeat_at") return (a.heartbeat_at || 0) - (b.heartbeat_at || 0);
+  return natural.compare(a[key] || "", b[key] || "");
+}
+
+let toastTimer = 0;
+function toast(text) {
+  $("toast").textContent = text;
+  $("toast").hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { $("toast").hidden = true; }, 2000);
+}
+
+async function copyText(text) {
+  // The async clipboard API exists only on HTTPS or localhost, and this page
+  // is normally opened over plain HTTP on the internal network.
+  if (window.isSecureContext && navigator.clipboard) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (err) { /* fall through to the selection-based copy */ }
+  }
+  const area = el("textarea", { value: text, readOnly: true });
+  area.style.position = "fixed";
+  area.style.opacity = "0";
+  document.body.append(area);
+  area.select();
+  let copied = false;
+  try { copied = document.execCommand("copy"); } catch (err) { copied = false; }
+  area.remove();
+  return copied;
+}
+
+// Sits inside a row that opens on click and on Enter/Space, so neither may
+// reach the row from here.
+function idButton(id) {
+  const button = el("button", { type: "button", textContent: id, title: "눌러서 ID 복사" });
+  button.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    const copied = await copyText(id);
+    if (document.contains(button)) button.focus();
+    toast(copied ? id + " 복사됨" : id + "을(를) 복사하지 못했습니다.");
+  });
+  button.addEventListener("keydown", (e) => e.stopPropagation());
+  return button;
 }
 
 function visible() {
@@ -171,12 +224,7 @@ function visible() {
     return [d.id, d.hostname, d.os, d.version, d.ip, d.heartbeat_ip, d.username]
       .some((v) => v && v.toLowerCase().includes(q));
   });
-  list.sort((a, b) => {
-    const x = sortValue(a, sort.key), y = sortValue(b, sort.key);
-    if (x < y) return -sort.dir;
-    if (x > y) return sort.dir;
-    return a.id.localeCompare(b.id);
-  });
+  list.sort((a, b) => compare(a, b, sort.key) * sort.dir || natural.compare(a.id, b.id));
   return list;
 }
 
@@ -272,7 +320,7 @@ function renderRows() {
     const created = Date.parse(d.created_at);
     const tr = el("tr", { className: "device", tabIndex: 0 },
       stateCell,
-      el("td", { className: "id", textContent: d.id }),
+      el("td", { className: "id" }, idButton(d.id)),
       el("td", { textContent: d.hostname || "—" }),
       el("td", { className: "os", textContent: d.os || "—", title: d.os || "" }),
       el("td", { className: "num", textContent: d.version || "—" }),
